@@ -33,6 +33,7 @@ class Cost(str, Enum):
 class Task(BaseModel):
     """Description of work to perform and routing preferences."""
     prompt: str
+    working_directory: str | None = None
     required_capabilities: set[str] = Field(default_factory=set)
     prefer_speed: bool = False
     prefer_cost: bool = False

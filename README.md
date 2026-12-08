@@ -175,3 +175,9 @@ switchyard --config workers.toml run -c reasoning --prefer-cost "What is the cap
 
 Without `--config`, the CLI continues to use its built-in mock-worker registry.
 Failed worker executions return an unsuccessful result and cause `run` to exit non-zero.
+
+## Pipebridge dispatch (opt-in MCP server)
+
+A separate worker-dispatch server provides explicit worker/worktree selection,
+background submission and result polling. It leaves the read-only process server
+unchanged. See [setup, permission boundaries and validation limits](docs/pipebridge-dispatch.md).
