@@ -165,7 +165,7 @@ async def test_forget_preserves_journal_but_hides_result_across_restart(tmp_path
     bridge.close()
     recovered = DispatchBridge(bridge.registry, {"pipebridge": root}, tmp_path / "jobs.sqlite3")
     try:
-        assert recovered.list_jobs() == {"jobs": []}
+        assert recovered.list_jobs() == {"jobs": [], "journal_healthy": True}
         with pytest.raises(ValueError):
             recovered.result(job_id)
         row = recovered.store.db.execute("SELECT * FROM jobs WHERE job_id=?", (job_id,)).fetchone()
@@ -206,3 +206,47 @@ async def test_failed_report_and_assignment_survive_restart(tmp_path):
         assert not recovered.busy
     finally:
         recovered.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failed_state", ["running", "succeeded"])
+async def test_transition_write_failure_is_unknown_and_quarantined(tmp_path, failed_state):
+    bridge, worker, root = setup(tmp_path)
+    worker.execute = AsyncMock(return_value=Result(output="report", worker_name="agy"))
+    original = bridge.store.transition
+
+    def transition(job_id, state, *args, **kwargs):
+        if state == failed_state:
+            raise OSError("disk fault")
+        return original(job_id, state, *args, **kwargs)
+
+    try:
+        with patch.object(bridge.store, "transition", side_effect=transition):
+            job_id = (await bridge.submit("agy", "pipebridge", "x"))["job_id"]
+            await bridge.jobs[job_id].task
+        result = bridge.result(job_id)
+        assert result["state"] == "unknown" and not result["state_persisted"]
+        assert not result["journal_healthy"]
+        assert bridge.list_jobs()["jobs"][0]["state"] == "unknown"
+        assert root in bridge.busy
+        assert worker.execute.await_count == (1 if failed_state == "succeeded" else 0)
+        with pytest.raises(ValueError, match="journal unhealthy"):
+            await bridge.submit("agy", "alias", "retry")
+    finally:
+        bridge.close()
+
+
+@pytest.mark.asyncio
+async def test_cancel_before_worker_coroutine_starts(tmp_path):
+    bridge, worker, root = setup(tmp_path)
+    worker.execute = AsyncMock()
+    try:
+        job_id = (await bridge.submit("agy", "pipebridge", "x"))["job_id"]
+        bridge.jobs[job_id].task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await bridge.jobs[job_id].task
+        assert bridge.result(job_id)["state"] == "interrupted"
+        worker.execute.assert_not_awaited()
+        assert root in bridge.busy
+    finally:
+        bridge.close()

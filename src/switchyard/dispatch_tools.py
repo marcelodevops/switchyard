@@ -6,6 +6,7 @@ import asyncio
 from dataclasses import dataclass
 from pathlib import Path
 import tomllib
+import sqlite3
 import uuid
 
 from .json_cli_worker import CodexWorker, OpenCodeWorker
@@ -31,6 +32,7 @@ class Job:
     truncated: bool = False
     task: asyncio.Task | None = None
     root: Path | None = None
+    state_persisted: bool = True
 
 
 class DispatchBridge:
@@ -55,6 +57,7 @@ class DispatchBridge:
         self.jobs: dict[str, Job] = {}
         self.busy: set[Path] = set()
         self.store = JobStore(state_db)
+        self.journal_healthy = True
         for row in self.store.visible():
             root = Path(row["root"])
             self.jobs[row["job_id"]] = Job(
@@ -70,11 +73,14 @@ class DispatchBridge:
         self.store.close()
 
     def list_jobs(self):
+        rows = self.store.visible()
         return {"jobs": [
-            {key: row[key] for key in ("job_id", "worker", "workspace", "state",
-                                      "created_at", "updated_at")}
-            for row in self.store.visible()
-        ]}
+            {**{key: row[key] for key in ("job_id", "worker", "workspace",
+                                         "created_at", "updated_at")},
+             "state": self.jobs[row["job_id"]].state,
+             "state_persisted": self.jobs[row["job_id"]].state_persisted}
+            for row in rows
+        ], "journal_healthy": self.journal_healthy}
 
     def targets(self) -> dict:
         return {
@@ -100,21 +106,47 @@ class DispatchBridge:
             raise ValueError("workspace is not configured")
         if root.resolve(strict=True) != root or not root.is_dir() or not (root / ".git").exists():
             raise ValueError("configured workspace is no longer valid")
+        if not self.journal_healthy:
+            raise ValueError("dispatch journal unhealthy; inspect diagnostics before restart")
         if root in self.busy:
             raise ValueError("workspace already has an active dispatch")
         if len(self.jobs) >= MAX_JOBS:
             raise ValueError("job capacity reached; forget completed results")
         job_id = uuid.uuid4().hex
         job = Job(worker, workspace, root=root)
-        self.store.create(job_id, worker, workspace, root, prompt)
+        try:
+            self.store.create(job_id, worker, workspace, root, prompt)
+        except (OSError, sqlite3.Error):
+            self.journal_healthy = False
+            raise
         self.jobs[job_id] = job
         self.busy.add(root)
         job.task = asyncio.create_task(self._run(job_id, job, selected, root, prompt))
+        job.task.add_done_callback(lambda task: self._finish_task(job_id, job, task))
         return {"job_id": job_id, "state": job.state}
 
+    def _persist_transition(self, job_id, job, state, output="", truncated=False, reason=""):
+        try:
+            self.store.transition(job_id, state, output, truncated, reason)
+        except (OSError, sqlite3.Error):
+            # The last durable state may still be queued/running. Never release
+            # the reservation or advertise a terminal result without its commit.
+            self.journal_healthy = False
+            job.state = "unknown"
+            job.state_persisted = False
+            job.output = "Journal write failed; execution outcome not durably established."
+            return False
+        job.state, job.output, job.truncated = state, output, truncated
+        return True
+
+    def _finish_task(self, job_id, job, task):
+        if task.cancelled() and job.state == "queued":
+            self._persist_transition(job_id, job, "interrupted",
+                                     reason="invocation cancelled before scheduling")
+
     async def _run(self, job_id, job, worker, root, prompt):
-        self.store.transition(job_id, "running", reason="worker invocation starting")
-        job.state = "running"
+        if not self._persist_transition(job_id, job, "running", reason="worker invocation starting"):
+            return
         try:
             result = await worker.execute(Task(prompt=prompt, working_directory=str(root)))
             raw = result.output.encode("utf-8")
@@ -123,8 +155,8 @@ class DispatchBridge:
             state = "succeeded" if result.success else "failed"
             reason = "worker reported outcome; not independently verified"
         except asyncio.CancelledError:
-            self.store.transition(job_id, "interrupted", reason="worker invocation cancelled; descendants unconfirmed")
-            job.state = "interrupted"
+            self._persist_transition(job_id, job, "interrupted",
+                                     reason="worker invocation cancelled; descendants unconfirmed")
             # Cancellation is not proof that descendants stopped.
             raise
         except Exception:
@@ -133,9 +165,8 @@ class DispatchBridge:
             truncated = False
             reason = "worker outcome unconfirmed"
         # Commit before exposing the result or releasing the workspace.
-        self.store.transition(job_id, state, output, truncated, reason)
-        job.state, job.output, job.truncated = state, output, truncated
-        if state in ("succeeded", "failed"):
+        if (self._persist_transition(job_id, job, state, output, truncated, reason)
+                and state in ("succeeded", "failed")):
             self.busy.discard(root)
 
     def result(self, job_id: str, forget: bool = False) -> dict:
@@ -146,7 +177,8 @@ class DispatchBridge:
             raise ValueError("cannot forget an active or unresolved job")
         result = {"job_id": job_id, "worker": job.worker, "workspace": job.workspace,
                   "state": job.state, "output": job.output, "truncated": job.truncated,
-                  "history": self.store.history(job_id), "verified": False}
+                  "history": self.store.history(job_id), "verified": False,
+                  "state_persisted": job.state_persisted, "journal_healthy": self.journal_healthy}
         if forget:
             self.store.forget(job_id)
             del self.jobs[job_id]

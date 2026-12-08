@@ -76,6 +76,11 @@ The journal commits the job ID, worker, canonical worktree path, prompt and
 timestamp before launch, and commits each state transition and bounded result
 before exposing it. Results include transition history and `verified: false`.
 The worker's success claim is never independent verification.
+If a journal write fails, new submissions stop. An affected in-flight job
+reports `unknown` with `state_persisted: false` and
+`journal_healthy: false`, rather than implying execution is still ongoing.
+The last committed history remains available if the database is readable;
+its workspace stays quarantined.
 
 On restart, queued/running jobs from the previous process become `unknown`.
 Their workers may still be executing, may have exited, or may never have
