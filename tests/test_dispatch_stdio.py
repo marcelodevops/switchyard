@@ -37,7 +37,7 @@ print(json.dumps({'type':'turn.completed'}))
     workspaces.write_text("[workspaces]\npipebridge=" + json.dumps(str(root)) + "\n")
     source = str(Path(__file__).resolve().parents[1] / "src")
     params = StdioServerParameters(command=sys.executable,
-        args=["-m","switchyard.dispatch_tools","--workers",str(workers),"--workspaces",str(workspaces)],
+        args=["-m","switchyard.dispatch_tools","--workers",str(workers),"--workspaces",str(workspaces),"--state-db",str(tmp_path / "jobs.sqlite3")],
         env={**os.environ, "PYTHONPATH":source})
     async def roundtrip():
         async with stdio_client(params) as (read, write):
@@ -53,7 +53,18 @@ print(json.dumps({'type':'turn.completed'}))
                     if result["state"] not in ("queued", "running"):
                         assert result["state"] == "succeeded"
                         assert result["output"] == "STUB_OK:literal $(x)"
-                        return
+                        return submitted["job_id"]
                     await asyncio.sleep(0.02)
                 pytest.fail("background job did not complete")
-    await asyncio.wait_for(roundtrip(), timeout=15)
+    job_id = await asyncio.wait_for(roundtrip(), timeout=15)
+    # A completely new server process must recover the same record.
+    async with stdio_client(params) as (read, write):
+        async with ClientSession(read, write) as session:
+            await session.initialize()
+            jobs = payload(await session.call_tool("dispatch_jobs", {}))
+            assert [job["job_id"] for job in jobs["jobs"]] == [job_id]
+            result = payload(await session.call_tool("dispatch_result", {"job_id": job_id}))
+            assert result["state"] == "succeeded"
+            assert result["output"] == "STUB_OK:literal $(x)"
+            assert result["verified"] is False
+            assert [event["state"] for event in result["history"]] == ["queued", "running", "succeeded"]
