@@ -5,6 +5,7 @@ import tomllib
 from pathlib import Path
 from typing import Any
 
+from switchyard.json_cli_worker import CodexWorker, OpenCodeWorker
 from switchyard.agy_worker import AgyWorker
 from switchyard.copilot_worker import CopilotWorker
 from switchyard.models import Cost, Speed
@@ -55,6 +56,14 @@ def _build_worker(entry: Any) -> OpenAICompatibleWorker | AgyWorker | QoderWorke
         "cost": Cost(entry.get("cost", Cost.MEDIUM.value)),
         "available": entry.get("available", True),
     }
+
+    if kind in ("codex", "opencode"):
+        cls = CodexWorker if kind == "codex" else OpenCodeWorker
+        return cls(**common, bin_path=entry.get("bin_path", kind), model=entry.get("model"),
+                   timeout=entry.get("timeout", 1800))
+
+    if kind == "freebuff":
+        raise ValueError("Freebuff is interactive-only; no supported noninteractive adapter")
 
     if kind == "mock":
         return MockWorker(**common, response_template=entry.get("response_template"))
@@ -116,7 +125,7 @@ def _build_worker(entry: Any) -> OpenAICompatibleWorker | AgyWorker | QoderWorke
 
     if kind != "openai-compatible":
         raise ValueError(
-            f"unsupported kind '{kind}' (expected 'openai-compatible', 'agy', 'qoder', 'copilot', or 'mock')"
+            f"unsupported kind '{kind}' (expected 'openai-compatible', 'agy', 'qoder', 'copilot', 'codex', 'opencode', or 'mock')"
         )
 
     endpoint = entry["endpoint"]

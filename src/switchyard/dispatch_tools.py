@@ -8,13 +8,14 @@ from pathlib import Path
 import tomllib
 import uuid
 
+from .json_cli_worker import CodexWorker, OpenCodeWorker
 from .agy_worker import AgyWorker
 from .copilot_worker import CopilotWorker
 from .qoder_worker import QoderWorker
 from .config import build_registry_from_config
 from .models import Task
 
-CLI_WORKERS = (AgyWorker, CopilotWorker, QoderWorker)
+CLI_WORKERS = (AgyWorker, CopilotWorker, QoderWorker, CodexWorker, OpenCodeWorker)
 MAX_JOBS = 128
 MAX_PROMPT = 32_768
 MAX_OUTPUT = 65_536

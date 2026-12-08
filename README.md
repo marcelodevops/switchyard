@@ -91,8 +91,10 @@ Switchyard is NOT:
 
 ## Configuration
 
-Pass `--config PATH` before the command to load workers from a TOML file. Switchyard supports four real worker kinds:
+Pass `--config PATH` before the command to load workers from a TOML file. Switchyard supports six real worker kinds:
 - **`openai-compatible`**: Connects via HTTP chat completions (e.g. local Colibrì/Qwen).
+- **`codex`**: Dispatches through `codex exec` with JSONL completion checking and an explicit working directory.
+- **`opencode`**: Dispatches through `opencode run --format json`; model choice stays explicit or uses the CLI default.
 - **`agy`**: Dispatches via the local Antigravity (`agy`) CLI non-interactive print mode.
 - **`qoder`**: Dispatches via the local Qoder (`qoder`) CLI non-interactive print mode.
 - **`copilot`**: Dispatches via GitHub Copilot CLI non-interactive prompt mode.
@@ -181,3 +183,8 @@ Failed worker executions return an unsuccessful result and cause `run` to exit n
 A separate worker-dispatch server provides explicit worker/worktree selection,
 background submission and result polling. It leaves the read-only process server
 unchanged. See [setup, permission boundaries and validation limits](docs/pipebridge-dispatch.md).
+
+Codex and AGY are the primary Pipebridge workers; OpenCode is optional. Freebuff
+currently remains interactive-only and is not an automatic dispatch adapter.
+Use the [worker template](examples/pipebridge-workers.toml) and
+[Desktop connection guide](docs/pipebridge-dispatch.md#chatgpt-desktop-registration).

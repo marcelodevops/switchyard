@@ -1,0 +1,29 @@
+# Copy only the CLI workers installed and authenticated on the Mac.
+# Omit model to use each CLI's configured default; do not infer a provider.
+[[workers]]
+name = "codex"
+kind = "codex"
+capabilities = ["coding", "debugging", "repo-editing", "reasoning"]
+speed = "fast"
+cost = "high"
+bin_path = "codex"
+timeout = 1800
+
+[[workers]]
+name = "agy"
+kind = "agy"
+capabilities = ["coding", "debugging", "repo-editing", "reasoning"]
+speed = "fast"
+cost = "medium"
+bin_path = "agy"
+timeout = 1800
+
+[[workers]]
+name = "opencode"
+kind = "opencode"
+capabilities = ["coding", "debugging", "repo-editing"]
+speed = "medium"
+cost = "low"
+bin_path = "opencode"
+timeout = 1800
+available = false
