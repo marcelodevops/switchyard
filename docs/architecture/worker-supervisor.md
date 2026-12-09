@@ -1,6 +1,6 @@
 # ADR-P1: Persistent worker supervisor
 
-- **Status:** Proposed (research prototype complete; not integrated)
+- **Status:** Accepted (prototype hardened and cross-platform CI verified; not yet integrated into production `switchyard`)
 - **Branch:** `research/p1-worker-supervisor`, based on PR #3 head
   `222585383b464129cda55089c9bb638e4a746e0e` (`fix/p0-durable-dispatch`)
 - **Prototype:** `experiments/supervisor/` (isolated; imports nothing from
@@ -167,7 +167,27 @@ Design rules that make it safe:
    *verified identity*, not by assumption: verified-alive → adopt and keep watching;
    anything else → `unknown`, workspace quarantined, output preserved.
 5. **Every state change is committed before it is advertised**, and the workspace
-   is released only after a committed terminal state.
+   is released only after a committed terminal state. If a journal transition
+   fails, the affected job's effective state is reported as `unknown` with
+   `state_persisted: false` and `last_durable_state`, and quarantine is preserved.
+6. **Operator-only reconciliation.** Quarantine release is never exposed on the
+   client/MCP protocol; it requires a separate local administrative CLI holding
+   the exclusive journal lock, SQLite health verification under that lock,
+   documented evidence, and explicit operator attestation that the worker and
+   its descendants have stopped.
+7. **Durable workspace reservations.** Reservations are bound per-job in SQLite
+   across `queued`, `running`, `unknown`, `interrupted`, and `orphaned` states,
+   surviving any number of restarts until resolved or operator-reconciled.
+8. **No automatic replay.** Uncertain, interrupted, and orphaned jobs are never
+   automatically retried or resumed, and unverified process-group signalling is
+   never performed on launch or identity failures.
+
+Summary of accepted architectural decisions:
+- **Persistent local supervisor** (single writer per state directory).
+- **Unix domain socket transport** (`0600`, kernel peer-uid check + random token).
+- **Operator-only reconciliation** (separate local administrative CLI).
+- **Durable workspace reservations** (SQLite-backed, per-job quarantine).
+- **No automatic replay** (fail-closed recovery with explicit reconciliation).
 
 ---
 
@@ -491,6 +511,16 @@ per-job "launch receipt"); that is proposed, not implemented.
   provider auth are untouched; the supervisor only spawns argv.
 - **Escaped descendants** (`setsid`, group change, double fork) are not tracked or
   killed.
+- **Remaining production requirements before rollout:**
+  - **Launch receipts:** child-written `(pid, start, tag)` before execution to
+    close the ambiguous `queued`-after-spawn window.
+  - **Bounded output storage:** log rotation and per-job output size caps.
+  - **Cross-supervisor workspace exclusion:** preventing two supervisors with
+    different state directories from concurrently owning the same workspace.
+  - **Escaped descendants:** stronger OS containment (`cgroups` / `launchd`
+    job tracking) beyond single-session process groups.
+  - **Real worker integration:** adapting Codex, AGY, Copilot, Qoder, and
+    OpenCode workers and running live Pipebridge verification.
 - **No cancellation, no stall watchdog, no journal rotation, no output size cap.**
 - **Deadlines use wall-clock time**, so a clock jump can fire early/late.
 - **Heartbeat staleness is not proof of supervisor death** (a wedged process may
