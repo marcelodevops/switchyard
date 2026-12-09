@@ -33,7 +33,7 @@ import tomllib
 import uuid
 
 from . import identity
-from .journal import Journal, JournalError, Heartbeat, QUARANTINED, TERMINAL, utc_now
+from .journal import Journal, JournalError, Heartbeat, TERMINAL
 from .protocol import (
     MAX_PROMPT_BYTES, ProtocolError, decode_request, encode_error, encode_ok,
     require_bool, require_float, require_int, require_str,
@@ -156,7 +156,9 @@ class Supervisor:
         self.journal = Journal(config.state_dir)
         self.heartbeat = Heartbeat(config.state_dir)
         self.token = secrets.token_hex(32)
-        self.busy: dict[Path, str] = {}
+        # root -> job ids that still own a reservation.  A set, not a single id:
+        # two unresolved jobs from different generations may share a workspace.
+        self.reservations: dict[Path, set[str]] = {}
         self.monitors: dict[str, asyncio.Task] = {}
         self.journal_healthy = True
         self.started_monotonic = time.monotonic()
@@ -238,6 +240,22 @@ class Supervisor:
             })
             await asyncio.sleep(interval)
 
+    # -- workspace reservations --------------------------------------------
+    def _reserve(self, root: Path, job_id: str) -> None:
+        self.reservations.setdefault(root, set()).add(job_id)
+
+    def _release(self, root: Path, job_id: str) -> None:
+        """Drop exactly this job's claim; another owner keeps the workspace."""
+        owners = self.reservations.get(root)
+        if owners is None:
+            return
+        owners.discard(job_id)
+        if not owners:
+            self.reservations.pop(root, None)
+
+    def _holders(self, root: Path) -> frozenset[str]:
+        return frozenset(self.reservations.get(root, ()))
+
     # -- recovery ----------------------------------------------------------
     async def _recover(self) -> None:
         """Never replay.  Adopt only what identity verification proves.
@@ -250,11 +268,19 @@ class Supervisor:
           -> adopt (keep monitoring, keep the workspace quarantined).
         * ``running`` without verification: ``unknown``, workspace quarantined,
           output preserved.  No new worker is started.
+        * ``unknown`` from an earlier generation: already unresolved, so only
+          its reservation is rebuilt.  Quarantine must survive every restart,
+          not just the first one after the crash that produced it.
+
+        Reservations are reconstructed from the journal, never from in-memory
+        state, and each one stays bound to the job id that owns it.
         """
-        for row in self.journal.unresolved():
+        for row in self.journal.reservations():
             job_id = row["job_id"]
             root = Path(row["root"])
-            self.busy[root] = job_id
+            self._reserve(root, job_id)
+            if row["state"] == "unknown":
+                continue
             if row["state"] == "queued":
                 self.journal.transition(
                     job_id, "unknown",
@@ -410,10 +436,12 @@ class Supervisor:
             )
         if not root.is_dir() or not (root / ".git").exists():
             raise ProtocolError("invalid_workspace", "configured workspace is no longer valid")
-        if root in self.busy:
+        holders = self._holders(root)
+        if holders:
             raise ProtocolError(
                 "workspace_busy",
-                "workspace already has an active or unresolved dispatch",
+                "workspace reserved by unresolved job(s): "
+                + ", ".join(sorted(holders)),
             )
         if self.journal.count_live() >= self.config.max_jobs:
             raise ProtocolError("capacity", "job capacity reached; forget terminal results")
@@ -430,7 +458,7 @@ class Supervisor:
         except sqlite3.Error as exc:
             self.journal_healthy = False
             raise ProtocolError("journal_unavailable", f"journal write failed: {exc}") from exc
-        self.busy[root] = job_id
+        self._reserve(root, job_id)
         tag = secrets.token_hex(16)
         environment = {**os.environ, identity.TAG_ENV: tag, "SWITCHYARD_JOB_ID": job_id}
         try:
@@ -500,7 +528,7 @@ class Supervisor:
             self.journal_healthy = False
             return
         if state in ("succeeded", "failed", "interrupted"):
-            self.busy.pop(root, None)
+            self._release(root, job_id)
         # "unknown" keeps the workspace quarantined until operator acknowledgement.
 
     # -- read paths --------------------------------------------------------
@@ -515,10 +543,13 @@ class Supervisor:
                 "unknown job; a missing or forgotten id does not prove no work happened",
             )
         if forget:
-            if row["state"] not in TERMINAL:
-                raise ProtocolError("active_job", "cannot forget an active or unresolved job")
-            self.journal.forget(job_id)
-            self.busy.pop(Path(row["root"]), None)
+            # The journal enforces "resolved only"; unknown/interrupted jobs must
+            # be acknowledged, which is the auditable way to release quarantine.
+            try:
+                self.journal.forget(job_id)
+            except JournalError as exc:
+                raise ProtocolError("unresolved_job", str(exc)) from exc
+            self._release(Path(row["root"]), job_id)
         return self._payload(row, offset)
 
     def _payload(self, row, offset: int) -> dict:
@@ -552,7 +583,8 @@ class Supervisor:
             "truncated": False,
             "exit_code": row["exit_code"],
             "deadline_at": row["deadline_at"],
-            "quarantined": row["state"] in QUARANTINED and not row["acknowledged"],
+            # Reported from the enforcement table, not derived a second time.
+            "quarantined": row["job_id"] in self._holders(Path(row["root"])),
             "acknowledged": bool(row["acknowledged"]),
             "worker_alive": worker_alive,
             "worker_identity": {
@@ -616,7 +648,9 @@ class Supervisor:
             job_id, row["state"], acknowledged=1,
             reason=f"operator acknowledged unresolved outcome: {note or 'no note'}",
         )
-        self.busy.pop(Path(row["root"]), None)
+        # Release only this job's claim: other unresolved jobs on the same
+        # workspace keep their own quarantine.
+        self._release(Path(row["root"]), job_id)
         refreshed = self.journal.get(job_id)
         return self._payload(refreshed, 0)
 

@@ -17,7 +17,11 @@ One long-lived supervisor process per state directory:
 - records `(pid, kernel start token, per-launch env tag)` for each worker and
   verifies all three before adopting, signalling or reporting liveness;
 - never replays a job: unresolved rows become `unknown` and quarantine the
-  workspace until an explicit `acknowledge`.
+  workspace until an explicit `acknowledge`;
+- keeps a reservation per job id, not per workspace: `queued`, `running` and
+  unacknowledged `unknown` rows all hold one, they are rebuilt from the journal
+  on **every** restart, forgetting a job only drops its own claim, and only
+  `succeeded`/`failed` rows may be forgotten at all.
 
 ## Run it
 
@@ -96,6 +100,10 @@ Real supervisor processes, real Unix sockets, real stub executables, real
 | `test_graceful_shutdown_keeps_worker_running_and_next_supervisor_adopts` | shutdown + adoption |
 | `test_socket_permissions_and_token_boundary` | permissions, token, peer credentials |
 | `test_second_supervisor_cannot_own_the_same_state_dir` | ownership |
+| `test_unknown_job_keeps_quarantine_across_a_second_restart` | quarantine survives repeated restarts |
+| `test_forgetting_a_resolved_job_does_not_release_another_jobs_reservation` | forget cannot release another job |
+| `test_acknowledging_one_unresolved_job_keeps_another_jobs_reservation` | ack cannot release another job |
+| `test_running_job_cannot_be_forgotten` | unresolved jobs cannot be forgotten |
 
 ## Deliberate limitations
 

@@ -381,3 +381,143 @@ def test_wait_returns_promptly_while_the_worker_is_still_running(
     with pytest.raises(ProtocolError) as excinfo:
         harness.client.submit("stub", "no-such-workspace", "x")
     assert excinfo.value.code == "unknown_workspace"
+
+
+# -- P1.1 defect 1: quarantine must survive every restart ------------------
+def test_unknown_job_keeps_quarantine_across_a_second_restart(
+    harness_factory, worktrees, tmp_path
+):
+    """Regression: a second restart rebuilt reservations from ``queued/running``
+    only, so an already-``unknown`` job silently stopped owning its workspace."""
+    marker = tmp_path / "launches"
+    root = worktrees("w1")
+    harness = harness_factory(
+        {"stub": {"argv": stub_argv(
+            "--lines", "2", "--interval", "0.05", "--hold", "0.6",
+            "--marker", str(marker)), "timeout": 30}},
+        {"w1": root},
+    ).start()
+    job_id = harness.client.submit("stub", "w1", "restart me twice")["job_id"]
+    wait_until(marker.exists)
+
+    harness.kill()  # generation 1 dies while the worker is alive
+    harness.start()
+    first = harness.wait_state(job_id, TERMINAL, timeout=20)
+    assert first["state"] == "unknown"
+    assert first["quarantined"] is True
+
+    harness.kill()  # generation 2 dies with the job already "unknown"
+    harness.start()
+    after = harness.client.result(job_id)
+    assert after["state"] == "unknown"
+    assert after["quarantined"] is True, "quarantine was lost on the second restart"
+    with pytest.raises(ProtocolError) as excinfo:
+        harness.client.submit("stub", "w1", "retry after restart")
+    assert excinfo.value.code == "workspace_busy"
+    assert job_id in excinfo.value.message
+    assert marker.read_text().count("\n") == 1, "the job must never be replayed"
+
+    # And an unresolved outcome still cannot be forgotten into a release.
+    with pytest.raises(ProtocolError) as excinfo:
+        harness.client.result(job_id, forget=True)
+    assert excinfo.value.code == "unresolved_job"
+    with pytest.raises(ProtocolError) as excinfo:
+        harness.client.submit("stub", "w1", "still retrying")
+    assert excinfo.value.code == "workspace_busy"
+
+    acknowledged = harness.client.acknowledge(job_id, "output inspected after restart")
+    assert acknowledged["quarantined"] is False
+    assert harness.client.submit("stub", "w1", "explicit retry")["state"] == "running"
+
+
+# -- P1.1 defect 2: forgetting must not release another job ---------------
+def test_forgetting_a_resolved_job_does_not_release_another_jobs_reservation(
+    harness_factory, worktrees
+):
+    """Regression: forget popped the workspace key unconditionally, freeing a
+    workspace that a newer job was still using."""
+    root = worktrees("w1")
+    harness = harness_factory(
+        {"stub": {"argv": stub_argv("--lines", "1", "--hold", "0.8"), "timeout": 30}},
+        {"w1": root},
+    ).start()
+    old = harness.client.submit("stub", "w1", "old job")["job_id"]
+    assert harness.wait_state(old, TERMINAL, timeout=20)["state"] == "succeeded"
+
+    holding = harness.client.submit("stub", "w1", "newer job")["job_id"]
+    assert harness.client.result(holding)["quarantined"] is True
+
+    forgotten = harness.client.result(old, forget=True)
+    assert forgotten["job_id"] == old
+    assert harness.client.result(holding)["quarantined"] is True
+    with pytest.raises(ProtocolError) as excinfo:
+        harness.client.submit("stub", "w1", "third job")
+    assert excinfo.value.code == "workspace_busy"
+    assert holding in excinfo.value.message
+
+    final = harness.wait_state(holding, TERMINAL, timeout=20)
+    assert final["state"] == "succeeded"
+    # The newer job's own completion is what frees the workspace.
+    assert harness.client.submit("stub", "w1", "third job")["state"] == "running"
+
+
+# -- P1.1 defect 3: acknowledging one job must not release another -------
+def test_acknowledging_one_unresolved_job_keeps_another_jobs_reservation(
+    harness_factory, worktrees
+):
+    """Regression: acknowledge popped the workspace key unconditionally, so
+    clearing an older unresolved job freed a newer unresolved job's workspace."""
+    root = worktrees("w1")
+    harness = harness_factory(
+        {"stub": {"argv": stub_argv("--lines", "1"), "timeout": 30}},
+        {"w1": root},
+    )
+    logs = harness.state_dir / "logs"
+    logs.mkdir(mode=0o700)
+    journal = Journal(harness.state_dir)
+    journal.register_generation("generation-a", 1, "token-a")
+    ids = ["unresolved-old", "unresolved-new"]
+    for job_id in ids:
+        journal.create(
+            job_id=job_id, worker="stub", workspace="w1", root=root,
+            prompt=job_id, argv=stub_argv(), log_path=logs / f"{job_id}.log",
+            deadline_at=time.time() + 60, generation="generation-a",
+        )
+    journal.close()
+    harness.start()
+
+    for job_id in ids:
+        payload = harness.client.result(job_id)
+        assert payload["state"] == "unknown"
+        assert payload["quarantined"] is True
+    with pytest.raises(ProtocolError) as excinfo:
+        harness.client.submit("stub", "w1", "blocked by two jobs")
+    assert excinfo.value.code == "workspace_busy"
+
+    harness.client.acknowledge(ids[0], "older job inspected")
+    with pytest.raises(ProtocolError) as excinfo:
+        harness.client.submit("stub", "w1", "blocked by the newer job")
+    assert excinfo.value.code == "workspace_busy", "ack released another job's workspace"
+    assert ids[1] in excinfo.value.message
+    assert harness.client.result(ids[1])["quarantined"] is True
+
+    harness.client.acknowledge(ids[1], "newer job inspected")
+    assert harness.client.submit("stub", "w1", "now allowed")["state"] == "running"
+
+
+def test_running_job_cannot_be_forgotten(harness_factory, worktrees):
+    root = worktrees("w1")
+    harness = harness_factory(
+        {"stub": {"argv": stub_argv("--lines", "1", "--hold", "0.6"), "timeout": 30}},
+        {"w1": root},
+    ).start()
+    job_id = harness.client.submit("stub", "w1", "forget me if you can")["job_id"]
+    with pytest.raises(ProtocolError) as excinfo:
+        harness.client.result(job_id, forget=True)
+    assert excinfo.value.code == "unresolved_job"
+    payload = harness.client.result(job_id)
+    assert payload["quarantined"] is True
+
+    assert harness.wait_state(job_id, TERMINAL, timeout=20)["state"] == "succeeded"
+    assert harness.client.result(job_id, forget=True)["job_id"] == job_id
+    assert [job["job_id"] for job in harness.client.list()["jobs"]] == []

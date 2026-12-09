@@ -16,6 +16,13 @@ import time
 
 TERMINAL = frozenset({"succeeded", "failed", "interrupted", "unknown"})
 QUARANTINED = frozenset({"queued", "running", "unknown"})
+#: Only an outcome that is actually established may be dropped from the journal.
+FORGETTABLE = frozenset({"succeeded", "failed"})
+#: SQL predicate for "this job still owns its workspace reservation".
+#: Derived from ``QUARANTINED`` so the state model has one definition;
+#: ``acknowledged`` is the only way an unresolved outcome stops owning it.
+_QUARANTINED_SQL = ",".join(f"'{state}'" for state in sorted(QUARANTINED))
+RESERVATION_SQL = f"forgotten=0 AND acknowledged=0 AND state IN ({_QUARANTINED_SQL})"
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS jobs (
@@ -187,6 +194,18 @@ class Journal:
             " ORDER BY created_at"
         ).fetchall()
 
+    def reservations(self) -> list[sqlite3.Row]:
+        """Every job that still owns a workspace reservation, oldest first.
+
+        Deliberately broader than :meth:`unresolved`: an ``unknown`` job keeps
+        its reservation across any number of supervisor restarts until an
+        operator acknowledges it.  Several jobs may legitimately hold the same
+        workspace, so callers must bind each reservation to its job id.
+        """
+        return self.db.execute(
+            f"SELECT * FROM jobs WHERE {RESERVATION_SQL} ORDER BY created_at"
+        ).fetchall()
+
     def history(self, job_id) -> list[dict]:
         return [
             dict(row) for row in self.db.execute(
@@ -196,6 +215,15 @@ class Journal:
         ]
 
     def forget(self, job_id) -> None:
+        """Hide a *resolved* job.  Unresolved jobs must be acknowledged first."""
+        row = self.get(job_id)
+        if row is None:
+            raise JournalError(f"unknown job: {job_id}")
+        if row["state"] not in FORGETTABLE:
+            raise JournalError(
+                f"refusing to forget job {job_id} in state {row['state']!r}:"
+                " only succeeded or failed jobs can be forgotten"
+            )
         with self.db:
             self.db.execute("UPDATE jobs SET forgotten=1 WHERE job_id=?", (job_id,))
 
