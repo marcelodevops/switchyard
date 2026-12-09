@@ -231,7 +231,7 @@ def test_supervisor_crash_is_detectable_and_job_is_not_replayed(
     root = worktrees("w1")
     harness = harness_factory(
         {"stub": {"argv": stub_argv(
-            "--lines", "2", "--interval", "0.05", "--hold", "1.5",
+            "--lines", "2", "--interval", "0.05", "--hold", "4.0",
             "--marker", str(marker)), "timeout": 30}},
         {"w1": root},
     ).start()
@@ -395,7 +395,7 @@ def test_graceful_shutdown_keeps_worker_running_and_next_supervisor_adopts(
     root = worktrees("w1")
     harness = harness_factory(
         {"stub": {"argv": stub_argv(
-            "--lines", "2", "--interval", "0.05", "--hold", "1.5",
+            "--lines", "2", "--interval", "0.05", "--hold", "4.0",
             "--marker", str(marker)), "timeout": 30}},
         {"w1": root},
     ).start()
