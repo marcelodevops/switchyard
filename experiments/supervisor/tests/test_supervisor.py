@@ -905,9 +905,22 @@ def test_journal_write_failure_is_exposed_without_a_durable_state(
         assert supervisor.journal_healthy is False
         assert payload["journal_healthy"] is False
         assert payload["state_persisted"] is False
-        assert payload["state"] == "queued", "an unrecorded outcome must not be reported"
+        assert payload["state"] == "unknown"
+        assert payload["last_durable_state"] == "queued"
         assert payload["quarantined"] is True
         assert job_id in supervisor._holders(root), "a failed write must not release"
+
+        listed = supervisor._list()
+        assert listed["journal_healthy"] is False
+        assert listed["jobs"][0]["state"] == "unknown"
+        assert listed["jobs"][0]["state_persisted"] is False
+        assert listed["jobs"][0]["last_durable_state"] == "queued"
+
+        waited = asyncio.run(supervisor._wait({"job_id": job_id, "offset": 0, "timeout": 10.0}))
+        assert waited["state"] == "unknown"
+        assert waited["state_persisted"] is False
+        assert waited["last_durable_state"] == "queued"
+        assert waited["quarantined"] is True
     finally:
         supervisor.journal.close()
 
@@ -956,9 +969,122 @@ def test_submit_fails_closed_when_the_running_transition_cannot_be_written(
         job_id = rows[0]["job_id"]
         assert job_id in supervisor._holders(root), "the workspace must stay quarantined"
 
-        # The launched worker was terminated rather than left running unwatched.
+        result_payload = supervisor._result({"job_id": job_id, "offset": 0, "forget": False})
+        assert result_payload["state"] == "unknown"
+        assert result_payload["state_persisted"] is False
+        assert result_payload["last_durable_state"] == "queued"
+        list_payload = supervisor._list()
+        assert list_payload["jobs"][0]["state"] == "unknown"
+        assert list_payload["jobs"][0]["state_persisted"] is False
+        assert list_payload["jobs"][0]["last_durable_state"] == "queued"
+
+        # The launched worker was terminated via verified identity rather than left unwatched.
         assert spawned, "no worker was launched"
         wait_until(lambda: not group_exists(spawned[0]), timeout=10)
         assert pid_alive(spawned[0]) is False
     finally:
         supervisor.journal.close()
+
+
+def test_identity_failure_does_not_signal_unverified_group_and_keeps_quarantine(
+    harness_factory, worktrees, monkeypatch
+):
+    root = worktrees("w1")
+    harness = harness_factory(
+        {"stub": {"argv": stub_argv("--lines", "1", "--interval", "0"), "timeout": 30}},
+        {"w1": root},
+    )
+    supervisor = Supervisor(load_config(harness.config_path))
+    supervisor.log_dir.mkdir(parents=True, exist_ok=True)
+    from experiments.supervisor import supervisor as supervisor_module
+
+    signalled: list[tuple[int, object]] = []
+    monkeypatch.setattr(
+        supervisor_module,
+        "terminate_group",
+        lambda pgid, **kw: signalled.append((pgid, kw)) or True,
+    )
+    monkeypatch.setattr(supervisor_module.identity, "capture", lambda pid, tag=None: None)
+    try:
+        with pytest.raises(ProtocolError) as excinfo:
+            asyncio.run(supervisor._submit({
+                "worker": "stub", "workspace": "w1", "prompt": "unidentified",
+            }))
+        assert excinfo.value.code == "identity_unverified"
+        assert "termination unverified" in excinfo.value.message
+        assert signalled == [], "must never signal a process group without verified identity"
+        rows = supervisor.journal.visible()
+        assert len(rows) == 1
+        assert rows[0]["job_id"] in supervisor._holders(root)
+    finally:
+        supervisor.journal.close()
+
+
+def test_launch_journal_failure_reports_uncertainty_when_termination_unverified(
+    harness_factory, worktrees, monkeypatch
+):
+    root = worktrees("w1")
+    harness = harness_factory(
+        {"stub": {"argv": stub_argv("--lines", "1", "--interval", "0"), "timeout": 30}},
+        {"w1": root},
+    )
+    supervisor = Supervisor(load_config(harness.config_path))
+    supervisor.log_dir.mkdir(parents=True, exist_ok=True)
+    from experiments.supervisor import supervisor as supervisor_module
+
+    durable_transition = supervisor.journal.transition
+
+    def failing(job_id, state, **kwargs):
+        if state == "running":
+            raise sqlite3.OperationalError("disk I/O error")
+        return durable_transition(job_id, state, **kwargs)
+
+    monkeypatch.setattr(supervisor.journal, "transition", failing)
+    monkeypatch.setattr(supervisor_module, "terminate_group", lambda pgid, **kw: False)
+    try:
+        with pytest.raises(ProtocolError) as excinfo:
+            asyncio.run(supervisor._submit({
+                "worker": "stub", "workspace": "w1", "prompt": "uncertain term",
+            }))
+        assert excinfo.value.code == "journal_unavailable"
+        assert "termination could not be established" in excinfo.value.message
+        rows = supervisor.journal.visible()
+        assert rows[0]["job_id"] in supervisor._holders(root)
+    finally:
+        supervisor.journal.close()
+
+
+def test_operator_checks_journal_health_under_lock_and_rejects_corrupt_journal_with_stale_heartbeat(
+    harness_factory, worktrees
+):
+    root = worktrees("w1")
+    harness = harness_factory(
+        {"stub": {"argv": stub_argv("--lines", "1"), "timeout": 30}},
+        {"w1": root},
+    )
+    seed_jobs(harness, ["stale-hb"], root=root, state="unknown")
+
+    # 1. While supervisor holds the lock, operator must fail with lock error even if heartbeat is unhealthy.
+    harness.start()
+    Heartbeat(harness.state_dir).write({
+        "generation": "live", "pid": 1, "start_token": "tok",
+        "state": "running", "journal_healthy": False,
+    })
+    locked = operator_cli(harness, "list")
+    assert locked.returncode == 2
+    assert "another supervisor owns this state directory" in locked.stderr
+    harness.stop()
+
+    # 2. With a stale-healthy heartbeat and a corrupted SQLite journal, operator must refuse.
+    Heartbeat(harness.state_dir).write({
+        "generation": "stale", "pid": 1, "start_token": "tok",
+        "state": "running", "journal_healthy": True,
+    })
+    (harness.state_dir / "journal.sqlite3").write_bytes(b"corrupted-sqlite-header")
+    corrupted = operator_cli(
+        harness, "reconcile", "--job-id", "stale-hb",
+        "--decision", "confirmed_stopped", "--evidence", "ps inspected",
+        "--reason", "operator", "--confirm-worker-stopped",
+    )
+    assert corrupted.returncode == 2
+    assert "unhealthy" in corrupted.stderr
