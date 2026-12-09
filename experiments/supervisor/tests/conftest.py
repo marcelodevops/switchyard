@@ -27,7 +27,7 @@ def toml_string(value: str) -> str:
 
 def stub_argv(*extra: str) -> list[str]:
     """A stub worker whose prompt is transported as one literal argv item."""
-    return [sys.executable, str(STUB), "--prompt", "{prompt}", *extra]
+    return [sys.executable, "-P", str(STUB), "--prompt", "{prompt}", *extra]
 
 
 def worker_toml(name: str, argv: list[str], timeout: float) -> str:

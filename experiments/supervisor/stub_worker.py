@@ -7,12 +7,19 @@ records its launch in a marker file so tests can prove "no replay happened".
 """
 from __future__ import annotations
 
-import argparse
 import os
+import sys
+
+# Avoid shadowing Python stdlib modules (e.g. operator.py in this directory)
+# when stub_worker.py is executed directly as a script.
+_HERE = os.path.dirname(os.path.abspath(__file__))
+if sys.path and os.path.abspath(sys.path[0]) == _HERE:
+    sys.path.pop(0)
+
+import argparse
 from pathlib import Path
 import signal
 import subprocess
-import sys
 import time
 
 
