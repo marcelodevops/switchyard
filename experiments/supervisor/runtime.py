@@ -1,0 +1,97 @@
+"""Worker launch and process-group control for the supervisor prototype."""
+from __future__ import annotations
+
+import asyncio
+from dataclasses import dataclass
+import os
+from pathlib import Path
+import signal
+import time
+
+PROMPT_PLACEHOLDER = "{prompt}"
+TERM_GRACE_SECONDS = 2.0
+KILL_GRACE_SECONDS = 2.0
+
+
+@dataclass(frozen=True)
+class WorkerSpec:
+    name: str
+    argv: tuple[str, ...]
+    timeout: float
+
+
+def build_argv(spec: WorkerSpec, prompt: str) -> list[str]:
+    """Substitute the prompt into exactly one argv item, never through a shell."""
+    placeholders = sum(item.count(PROMPT_PLACEHOLDER) for item in spec.argv)
+    if placeholders != 1:
+        raise ValueError(
+            f"worker {spec.name!r} argv must contain exactly one {PROMPT_PLACEHOLDER}"
+        )
+    return [item.replace(PROMPT_PLACEHOLDER, prompt) for item in spec.argv]
+
+
+def group_exists(pgid: int) -> bool:
+    if pgid <= 0:
+        return False
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def terminate_group(pgid: int, *, term_grace: float = TERM_GRACE_SECONDS,
+                    kill_grace: float = KILL_GRACE_SECONDS) -> bool:
+    """SIGTERM then SIGKILL the whole process group; True when no member remains.
+
+    Only group members are reachable.  A descendant that called ``setsid``
+    escaped the group and is not tracked (documented limitation).
+    """
+    if not group_exists(pgid):
+        return True
+    for sig, grace in ((signal.SIGTERM, term_grace), (signal.SIGKILL, kill_grace)):
+        try:
+            os.killpg(pgid, sig)
+        except ProcessLookupError:
+            return True
+        except PermissionError:
+            return False
+        deadline = time.monotonic() + grace
+        while time.monotonic() < deadline:
+            if not group_exists(pgid):
+                return True
+            time.sleep(0.02)
+    return not group_exists(pgid)
+
+
+async def spawn(argv: list[str], *, root: Path, log_path: Path, env: dict) -> asyncio.subprocess.Process:
+    """Start a worker in its own session with output redirected straight to a file.
+
+    File redirection (instead of pipes) is what makes output survive a supervisor
+    crash and lets a restarted supervisor read everything written while it was
+    gone.  The trade-off: no pipe backpressure and no hard size cap.
+    """
+    fd = os.open(log_path, os.O_CREAT | os.O_WRONLY | os.O_APPEND, 0o600)
+    handle = os.fdopen(fd, "wb", buffering=0)
+    try:
+        return await asyncio.create_subprocess_exec(
+            *argv,
+            cwd=str(root),
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=handle,
+            stderr=handle,
+            start_new_session=True,
+            close_fds=True,
+            env=env,
+        )
+    finally:
+        handle.close()
+
+
+def log_size(path: Path) -> int:
+    try:
+        return path.stat().st_size
+    except OSError:
+        return 0

@@ -1,0 +1,725 @@
+"""Persistent local worker supervisor (research prototype, P1).
+
+Lifetime model:
+
+* The supervisor is a single long-lived process per state directory.  It owns
+  the journal (``flock``), the Unix socket, the client token and the heartbeat.
+* Workers are started in their own POSIX session with stdout/stderr redirected
+  to a per-job log file, so they outlive both the MCP client that submitted
+  them and the supervisor itself.
+* Clients are stateless: connect, one JSON line, one JSON response, disconnect.
+  Any number of them may talk to the same supervisor at the same time.
+
+Nothing here is imported by the ``switchyard`` package and no production
+dispatch, job storage or reconciliation code is touched.
+"""
+from __future__ import annotations
+
+import argparse
+import asyncio
+from dataclasses import dataclass
+import hmac
+import os
+from pathlib import Path
+import secrets
+import signal
+import socket
+import sqlite3
+import struct
+import subprocess
+import sys
+import time
+import tomllib
+import uuid
+
+from . import identity
+from .journal import Journal, JournalError, Heartbeat, QUARANTINED, TERMINAL, utc_now
+from .protocol import (
+    MAX_PROMPT_BYTES, ProtocolError, decode_request, encode_error, encode_ok,
+    require_bool, require_float, require_int, require_str,
+)
+from .runtime import WorkerSpec, build_argv, log_size, spawn, terminate_group
+
+MAX_CHUNK = 65_536
+MAX_WAIT = 30.0
+SOCKET_PATH_LIMIT = 100  # macOS sun_path is 104 bytes including NUL
+
+
+# --------------------------------------------------------------------------
+# configuration
+# --------------------------------------------------------------------------
+@dataclass(frozen=True)
+class Config:
+    state_dir: Path
+    socket_path: Path
+    workers: dict[str, WorkerSpec]
+    workspaces: dict[str, Path]
+    max_jobs: int
+    heartbeat_interval: float
+    default_timeout: float
+
+
+def load_config(path: Path) -> Config:
+    with Path(path).open("rb") as stream:
+        data = tomllib.load(stream)
+    allowed = {"supervisor", "workers", "workspaces"}
+    if set(data) - allowed:
+        raise ValueError(f"unexpected config keys: {sorted(set(data) - allowed)}")
+    supervisor = data.get("supervisor", {})
+    if not isinstance(supervisor, dict) or "state_dir" not in supervisor:
+        raise ValueError("[supervisor] state_dir is required")
+    state_dir = Path(supervisor["state_dir"])
+    if not state_dir.is_absolute():
+        raise ValueError("state_dir must be absolute")
+    socket_path = Path(supervisor.get("socket", state_dir / "supervisor.sock"))
+    if not socket_path.is_absolute():
+        raise ValueError("socket must be absolute")
+    if len(str(socket_path).encode()) > SOCKET_PATH_LIMIT:
+        raise ValueError(
+            f"socket path exceeds {SOCKET_PATH_LIMIT} bytes; choose a shorter state_dir"
+        )
+    workspaces: dict[str, Path] = {}
+    for name, value in data.get("workspaces", {}).items():
+        if not isinstance(name, str) or not name or not isinstance(value, str):
+            raise ValueError("workspace aliases must map to absolute paths")
+        root = Path(value)
+        if not root.is_absolute():
+            raise ValueError("workspace paths must be absolute")
+        resolved = root.resolve(strict=True)
+        if not resolved.is_dir() or not (resolved / ".git").exists():
+            raise ValueError(f"workspace {name!r} is not an existing Git checkout")
+        workspaces[name] = resolved
+    if not workspaces:
+        raise ValueError("at least one workspace must be configured")
+    workers: dict[str, WorkerSpec] = {}
+    for entry in data.get("workers", []):
+        if not isinstance(entry, dict):
+            raise ValueError("each [[workers]] entry must be a table")
+        name = entry.get("name")
+        argv = entry.get("argv")
+        timeout = entry.get("timeout", 60.0)
+        if not isinstance(name, str) or not name or name in workers:
+            raise ValueError("worker names must be unique nonempty strings")
+        if (not isinstance(argv, list) or not argv
+                or not all(isinstance(item, str) and item for item in argv)):
+            raise ValueError(f"worker {name!r} needs a nonempty argv list of strings")
+        build_argv(WorkerSpec(name, tuple(argv), 1.0), "probe")  # placeholder check
+        if type(timeout) not in (int, float) or timeout <= 0:
+            raise ValueError(f"worker {name!r} timeout must be positive")
+        workers[name] = WorkerSpec(name, tuple(argv), float(timeout))
+    if not workers:
+        raise ValueError("at least one worker must be configured")
+    max_jobs = supervisor.get("max_jobs", 128)
+    heartbeat_interval = supervisor.get("heartbeat_interval", 0.25)
+    if type(max_jobs) is not int or max_jobs <= 0:
+        raise ValueError("max_jobs must be a positive integer")
+    if type(heartbeat_interval) not in (int, float) or not 0.05 <= heartbeat_interval <= 60:
+        raise ValueError("heartbeat_interval must be between 0.05 and 60 seconds")
+    return Config(
+        state_dir=state_dir.resolve(),
+        socket_path=socket_path,
+        workers=workers,
+        workspaces=workspaces,
+        max_jobs=max_jobs,
+        heartbeat_interval=float(heartbeat_interval),
+        default_timeout=float(supervisor.get("default_timeout", 300.0)),
+    )
+
+
+def peer_uid(sock: socket.socket) -> int | None:
+    """Kernel-verified uid of the process on the other end of the socket."""
+    if sys.platform == "darwin":
+        try:
+            raw = sock.getsockopt(0, 0x001, 84)  # SOL_LOCAL, LOCAL_PEERCRED
+            return struct.unpack("=Ii", raw[:8])[1]
+        except OSError:
+            return None
+    if sys.platform.startswith("linux"):
+        try:
+            pid, uid, _gid = struct.unpack("3i", sock.getsockopt(socket.SOL_SOCKET, 17, 12))
+            return uid
+        except OSError:
+            return None
+    return None
+
+
+# --------------------------------------------------------------------------
+# supervisor
+# --------------------------------------------------------------------------
+class Supervisor:
+    def __init__(self, config: Config):
+        self.config = config
+        self.generation = uuid.uuid4().hex
+        self.start_token = identity.start_token(os.getpid())
+        if self.start_token is None:
+            raise JournalError("cannot determine this supervisor's own process identity")
+        self.journal = Journal(config.state_dir)
+        self.heartbeat = Heartbeat(config.state_dir)
+        self.token = secrets.token_hex(32)
+        self.busy: dict[Path, str] = {}
+        self.monitors: dict[str, asyncio.Task] = {}
+        self.journal_healthy = True
+        self.started_monotonic = time.monotonic()
+        self.stop_event = asyncio.Event()
+        self._heartbeat_task: asyncio.Task | None = None
+        self._server: asyncio.AbstractServer | None = None
+        self.log_dir = config.state_dir / "logs"
+
+    # -- lifecycle ---------------------------------------------------------
+    async def serve(self) -> None:
+        self.log_dir.mkdir(parents=True, mode=0o700, exist_ok=True)
+        self._write_token()
+        self.journal.register_generation(self.generation, os.getpid(), self.start_token)
+        await self._recover()
+        socket_path = self.config.socket_path
+        if socket_path.exists() or socket_path.is_socket():
+            socket_path.unlink(missing_ok=True)
+        self._server = await asyncio.start_unix_server(
+            self._handle, path=str(socket_path), backlog=64
+        )
+        os.chmod(socket_path, 0o600)
+        loop = asyncio.get_running_loop()
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            try:
+                loop.add_signal_handler(sig, self.stop_event.set)
+            except NotImplementedError:  # pragma: no cover - non-POSIX event loops
+                pass
+        self._heartbeat_task = asyncio.create_task(self._beat())
+        print(f"supervisor {self.generation} listening on {socket_path}", flush=True)
+        try:
+            await self.stop_event.wait()
+        finally:
+            await self._shutdown()
+
+    async def _shutdown(self) -> None:
+        if self._server is not None:
+            self._server.close()
+            await self._server.wait_closed()
+        for job_id, task in list(self.monitors.items()):
+            task.cancel()
+        if self.monitors:
+            await asyncio.gather(*self.monitors.values(), return_exceptions=True)
+        if self._heartbeat_task is not None:
+            self._heartbeat_task.cancel()
+            try:
+                await self._heartbeat_task
+            except (asyncio.CancelledError, Exception):
+                pass
+        self.heartbeat.write({
+            "generation": self.generation, "pid": os.getpid(),
+            "start_token": self.start_token, "state": "stopped",
+        })
+        self.config.socket_path.unlink(missing_ok=True)
+        try:
+            self.journal.close_generation(self.generation, "supervisor stopped; workers left running")
+        except sqlite3.Error:
+            self.journal_healthy = False
+        self.journal.close()
+
+    def _write_token(self) -> None:
+        path = self.config.state_dir / "token"
+        fd = os.open(path, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as stream:
+            stream.write(self.token + "\n")
+        os.chmod(path, 0o600)
+
+    async def _beat(self) -> None:
+        interval = self.config.heartbeat_interval
+        while True:
+            self.heartbeat.write({
+                "generation": self.generation,
+                "pid": os.getpid(),
+                "start_token": self.start_token,
+                "state": "running",
+                "jobs_active": sum(
+                    1 for job_id in self.monitors
+                ),
+                "uptime_seconds": round(time.monotonic() - self.started_monotonic, 3),
+            })
+            await asyncio.sleep(interval)
+
+    # -- recovery ----------------------------------------------------------
+    async def _recover(self) -> None:
+        """Never replay.  Adopt only what identity verification proves.
+
+        Rules:
+        * ``queued`` at startup: the crash may have happened between journal
+          create and launch, or after launch but before the identity commit.
+          Both are indistinguishable, so the job becomes ``unknown``.
+        * ``running`` with a verified identity: the same worker is still alive
+          -> adopt (keep monitoring, keep the workspace quarantined).
+        * ``running`` without verification: ``unknown``, workspace quarantined,
+          output preserved.  No new worker is started.
+        """
+        for row in self.journal.unresolved():
+            job_id = row["job_id"]
+            root = Path(row["root"])
+            self.busy[root] = job_id
+            if row["state"] == "queued":
+                self.journal.transition(
+                    job_id, "unknown",
+                    reason="supervisor stopped before worker identity was recorded;"
+                           " launch state ambiguous, not replayed",
+                )
+                continue
+            ident = identity.identity_from_row(
+                row["worker_pid"], row["worker_start"], row["worker_tag"]
+            )
+            if ident is not None and ident.verify():
+                self.journal.transition(
+                    job_id, "running", generation=self.generation,
+                    reason="adopted after supervisor restart; worker identity verified",
+                )
+                deadline_at = row["deadline_at"] or (
+                    time.time() + self.config.default_timeout
+                )
+                self._track(job_id, asyncio.create_task(
+                    self._adopt(job_id, root, ident, deadline_at)
+                ))
+            else:
+                self.journal.transition(
+                    job_id, "unknown",
+                    reason="worker identity unverified after restart;"
+                           " outcome unknown, not replayed",
+                )
+
+    async def _adopt(self, job_id: str, root: Path, ident, deadline_at: float) -> None:
+        """Watch a worker we did not start.  Exit status is unknowable (no waitpid)."""
+        while True:
+            await asyncio.sleep(0.2)
+            if time.time() > deadline_at:
+                verified = ident.verify()
+                gone = (
+                    await asyncio.to_thread(terminate_group, ident.pid)
+                    if verified else False
+                )
+                self._finish(
+                    job_id, root, "unknown",
+                    reason="deadline exceeded while adopted; "
+                           f"process group terminated={gone}; exit status unverifiable",
+                )
+                return
+            if not ident.verify():
+                self._finish(
+                    job_id, root, "unknown",
+                    reason="adopted worker exited; exit status unverifiable, not replayed",
+                )
+                return
+
+    def _track(self, job_id: str, task: asyncio.Task) -> None:
+        self.monitors[job_id] = task
+
+        def done(_task: asyncio.Task) -> None:
+            self.monitors.pop(job_id, None)
+
+        task.add_done_callback(done)
+
+    # -- request handling --------------------------------------------------
+    async def _handle(self, reader: asyncio.StreamReader,
+                      writer: asyncio.StreamWriter) -> None:
+        try:
+            raw_socket = writer.get_extra_info("socket")
+            uid = peer_uid(raw_socket) if raw_socket is not None else None
+            if uid is None or uid != os.getuid():
+                raise ProtocolError(
+                    "unauthorized",
+                    "peer credentials unavailable or peer uid differs from supervisor uid",
+                )
+            line = await asyncio.wait_for(reader.readline(), timeout=10)
+            request = decode_request(line)
+            result = await self._dispatch(request)
+            writer.write(encode_ok(result))
+        except ProtocolError as exc:
+            writer.write(encode_error(exc.code, exc.message))
+        except asyncio.TimeoutError:
+            writer.write(encode_error("timeout", "request read timed out"))
+        except (ConnectionResetError, BrokenPipeError):
+            return
+        except Exception:  # keep the supervisor alive; the client is untrusted
+            writer.write(encode_error(
+                "internal", "supervisor error; inspect the supervisor log"
+            ))
+        finally:
+            try:
+                await writer.drain()
+            except (ConnectionResetError, BrokenPipeError):
+                pass
+            writer.close()
+
+    async def _dispatch(self, request: dict) -> dict:
+        if not hmac.compare_digest(request["token"], self.token):
+            raise ProtocolError("unauthorized", "invalid supervisor token")
+        op = request["op"]
+        args = request["args"]
+        if op == "ping":
+            return self._ping()
+        if op == "targets":
+            return {
+                "workers": [
+                    {"name": spec.name, "timeout": spec.timeout, "available": True}
+                    for spec in self.config.workers.values()
+                ],
+                "workspaces": sorted(self.config.workspaces),
+                "execution_boundary": "working directory only; not a sandbox",
+                "supervisor_generation": self.generation,
+            }
+        if op == "submit":
+            return await self._submit(args)
+        if op == "result":
+            return self._result(args)
+        if op == "list":
+            return self._list()
+        if op == "wait":
+            return await self._wait(args)
+        if op == "acknowledge":
+            return self._acknowledge(args)
+        if op == "stop":
+            asyncio.get_running_loop().call_later(0.05, self.stop_event.set)
+            return {"generation": self.generation, "stopping": True}
+        raise ProtocolError("unknown_op", "unknown operation")
+
+    def _ping(self) -> dict:
+        heartbeat = self.heartbeat.read() or {}
+        return {
+            "supervisor_pid": os.getpid(),
+            "supervisor_start_token": self.start_token,
+            "supervisor_generation": self.generation,
+            "started_at": heartbeat.get("updated_at"),
+            "uptime_seconds": round(time.monotonic() - self.started_monotonic, 3),
+            "state_dir": str(self.config.state_dir),
+            "socket_path": str(self.config.socket_path),
+            "heartbeat_interval": self.config.heartbeat_interval,
+            "journal_healthy": self.journal_healthy,
+            "platform": sys.platform,
+        }
+
+    async def _submit(self, args: dict) -> dict:
+        worker = require_str(args, "worker")
+        workspace = require_str(args, "workspace")
+        prompt = require_str(args, "prompt", max_bytes=MAX_PROMPT_BYTES)
+        spec = self.config.workers.get(worker)
+        if spec is None:
+            raise ProtocolError("unknown_worker", "worker is not configured")
+        root = self.config.workspaces.get(workspace)
+        if root is None:
+            raise ProtocolError("unknown_workspace", "workspace is not configured")
+        if not self.journal_healthy:
+            raise ProtocolError(
+                "journal_unavailable",
+                "journal write failed earlier; refusing new dispatch until restart",
+            )
+        if not root.is_dir() or not (root / ".git").exists():
+            raise ProtocolError("invalid_workspace", "configured workspace is no longer valid")
+        if root in self.busy:
+            raise ProtocolError(
+                "workspace_busy",
+                "workspace already has an active or unresolved dispatch",
+            )
+        if self.journal.count_live() >= self.config.max_jobs:
+            raise ProtocolError("capacity", "job capacity reached; forget terminal results")
+        job_id = uuid.uuid4().hex
+        log_path = self.log_dir / f"{job_id}.log"
+        deadline_at = time.time() + spec.timeout
+        argv = build_argv(spec, prompt)
+        try:
+            self.journal.create(
+                job_id=job_id, worker=worker, workspace=workspace, root=root,
+                prompt=prompt, argv=argv, log_path=log_path,
+                deadline_at=deadline_at, generation=self.generation,
+            )
+        except sqlite3.Error as exc:
+            self.journal_healthy = False
+            raise ProtocolError("journal_unavailable", f"journal write failed: {exc}") from exc
+        self.busy[root] = job_id
+        tag = secrets.token_hex(16)
+        environment = {**os.environ, identity.TAG_ENV: tag, "SWITCHYARD_JOB_ID": job_id}
+        try:
+            process = await spawn(argv, root=root, log_path=log_path, env=environment)
+        except (OSError, ValueError) as exc:
+            self._finish(job_id, root, "failed", reason=f"worker failed to start: {exc}")
+            raise ProtocolError("spawn_failed", f"worker could not be started: {exc}") from exc
+        ident = identity.capture(process.pid, tag)
+        try:
+            self.journal.transition(
+                job_id, "running", pgid=process.pid, worker_pid=process.pid,
+                worker_start=ident.start_token if ident else None,
+                worker_tag=tag, generation=self.generation,
+                reason="launched in a new session; supervisor monitoring",
+            )
+        except sqlite3.Error:
+            self.journal_healthy = False
+        self._track(job_id, asyncio.create_task(
+            self._monitor(job_id, root, process, ident, deadline_at)
+        ))
+        return {"job_id": job_id, "state": "running", "deadline_at": deadline_at}
+
+    async def _monitor(self, job_id: str, root: Path, process, ident, deadline_at: float) -> None:
+        timed_out = False
+        try:
+            remaining = max(0.0, deadline_at - time.time())
+            try:
+                await asyncio.wait_for(process.wait(), timeout=remaining)
+            except asyncio.TimeoutError:
+                timed_out = True
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            self._finish(job_id, root, "unknown",
+                         reason="supervisor failed while waiting for the worker")
+            return
+        if timed_out:
+            # Only kill a group whose leader still verifies: a reused pgid must
+            # never be signalled by accident.
+            verified = ident is not None and ident.verify()
+            gone = await asyncio.to_thread(terminate_group, process.pid) if verified else False
+            try:
+                await process.wait()
+            except Exception:
+                pass
+            self._finish(
+                job_id, root, "failed" if gone else "unknown", exit_code=process.returncode,
+                reason=("execution deadline exceeded; process group terminated"
+                        if gone else
+                        "execution deadline exceeded; group termination unverified"),
+            )
+            return
+        exit_code = process.returncode
+        state = "succeeded" if exit_code == 0 else "failed"
+        self._finish(
+            job_id, root, state, exit_code=exit_code,
+            reason=f"worker exited with code {exit_code};"
+                   " output is an unverified worker report",
+        )
+
+    def _finish(self, job_id: str, root: Path, state: str, *, exit_code=None,
+                reason: str = "") -> None:
+        try:
+            self.journal.transition(job_id, state, reason=reason, exit_code=exit_code)
+        except sqlite3.Error:
+            # Never advertise a state or release a workspace without a commit.
+            self.journal_healthy = False
+            return
+        if state in ("succeeded", "failed", "interrupted"):
+            self.busy.pop(root, None)
+        # "unknown" keeps the workspace quarantined until operator acknowledgement.
+
+    # -- read paths --------------------------------------------------------
+    def _result(self, args: dict) -> dict:
+        job_id = require_str(args, "job_id")
+        offset = require_int(args, "offset")
+        forget = require_bool(args, "forget")
+        row = self.journal.get(job_id)
+        if row is None or row["forgotten"]:
+            raise ProtocolError(
+                "unknown_job",
+                "unknown job; a missing or forgotten id does not prove no work happened",
+            )
+        if forget:
+            if row["state"] not in TERMINAL:
+                raise ProtocolError("active_job", "cannot forget an active or unresolved job")
+            self.journal.forget(job_id)
+            self.busy.pop(Path(row["root"]), None)
+        return self._payload(row, offset)
+
+    def _payload(self, row, offset: int) -> dict:
+        log_path = Path(row["log_path"])
+        total = log_size(log_path)
+        chunk = b""
+        if offset < total:
+            try:
+                with log_path.open("rb") as stream:
+                    stream.seek(offset)
+                    chunk = stream.read(MAX_CHUNK)
+            except OSError:
+                chunk = b""
+        next_offset = offset + len(chunk)
+        ident = identity.identity_from_row(
+            row["worker_pid"], row["worker_start"], row["worker_tag"]
+        )
+        worker_alive = bool(
+            row["state"] == "running" and ident is not None and ident.verify()
+        )
+        return {
+            "job_id": row["job_id"],
+            "worker": row["worker"],
+            "workspace": row["workspace"],
+            "state": row["state"],
+            "output_chunk": chunk.decode("utf-8", "replace"),
+            "offset": offset,
+            "next_offset": next_offset,
+            "total_bytes": total,
+            "has_more": next_offset < total,
+            "truncated": False,
+            "exit_code": row["exit_code"],
+            "deadline_at": row["deadline_at"],
+            "quarantined": row["state"] in QUARANTINED and not row["acknowledged"],
+            "acknowledged": bool(row["acknowledged"]),
+            "worker_alive": worker_alive,
+            "worker_identity": {
+                "pid": row["worker_pid"], "start_token": row["worker_start"],
+            } if row["worker_pid"] else None,
+            "verified": False,
+            "state_persisted": True,
+            "journal_healthy": self.journal_healthy,
+            "supervisor_generation": row["generation"],
+            "current_generation": self.generation,
+            "history": self.journal.history(row["job_id"]),
+        }
+
+    def _list(self) -> dict:
+        return {
+            "jobs": [
+                {
+                    "job_id": row["job_id"],
+                    "worker": row["worker"],
+                    "workspace": row["workspace"],
+                    "state": row["state"],
+                    "acknowledged": bool(row["acknowledged"]),
+                    "created_at": row["created_at"],
+                    "updated_at": row["updated_at"],
+                    "total_bytes": log_size(Path(row["log_path"])),
+                }
+                for row in self.journal.visible()
+            ],
+            "journal_healthy": self.journal_healthy,
+            "supervisor_generation": self.generation,
+        }
+
+    async def _wait(self, args: dict) -> dict:
+        job_id = require_str(args, "job_id")
+        offset = require_int(args, "offset")
+        timeout = require_float(args, "timeout", 10.0, MAX_WAIT)
+        deadline = time.monotonic() + timeout
+        while True:
+            row = self.journal.get(job_id)
+            if row is None or row["forgotten"]:
+                raise ProtocolError("unknown_job", "unknown job id")
+            payload = self._payload(row, offset)
+            if row["state"] in TERMINAL or time.monotonic() >= deadline:
+                return payload
+            await asyncio.sleep(0.025)
+
+    def _acknowledge(self, args: dict) -> dict:
+        job_id = require_str(args, "job_id")
+        note = args.get("note", "")
+        if not isinstance(note, str) or len(note.encode()) > 1024:
+            raise ProtocolError("bad_args", "note must be a string of at most 1024 bytes")
+        row = self.journal.get(job_id)
+        if row is None or row["forgotten"]:
+            raise ProtocolError("unknown_job", "unknown job id")
+        if row["state"] not in ("unknown", "interrupted"):
+            raise ProtocolError(
+                "not_acknowledgeable",
+                "only unknown or interrupted jobs can be acknowledged",
+            )
+        self.journal.transition(
+            job_id, row["state"], acknowledged=1,
+            reason=f"operator acknowledged unresolved outcome: {note or 'no note'}",
+        )
+        self.busy.pop(Path(row["root"]), None)
+        refreshed = self.journal.get(job_id)
+        return self._payload(refreshed, 0)
+
+
+# --------------------------------------------------------------------------
+# CLI
+# --------------------------------------------------------------------------
+def _repo_root() -> Path:
+    return Path(__file__).resolve().parents[2]
+
+
+def cmd_run(config_path: Path) -> int:
+    config = load_config(config_path)
+    try:
+        supervisor = Supervisor(config)
+    except JournalError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    try:
+        asyncio.run(supervisor.serve())
+    except KeyboardInterrupt:
+        pass
+    return 0
+
+
+def cmd_start(config_path: Path) -> int:
+    from .client import SupervisorClient, SupervisorUnavailable
+
+    config = load_config(config_path)
+    client = SupervisorClient(config.socket_path, config.state_dir)
+    try:
+        client.ping(timeout=0.5)
+        print(f"already running: {client.ping()['supervisor_generation']}")
+        return 0
+    except SupervisorUnavailable:
+        pass
+    config.state_dir.mkdir(parents=True, mode=0o700, exist_ok=True)
+    os.chmod(config.state_dir, 0o700)
+    log_path = config.state_dir / "supervisor.log"
+    stream = log_path.open("ab")
+    env = {**os.environ, "PYTHONPATH": str(_repo_root())}
+    process = subprocess.Popen(
+        [sys.executable, "-m", "experiments.supervisor.supervisor", "run",
+         "--config", str(config_path)],
+        cwd=str(_repo_root()), stdout=stream, stderr=stream,
+        stdin=subprocess.DEVNULL, start_new_session=True, env=env,
+    )
+    stream.close()
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        if process.poll() is not None:
+            tail = log_path.read_text(errors="replace")[-2000:]
+            print(f"error: supervisor exited with {process.returncode}\n{tail}", file=sys.stderr)
+            return 1
+        try:
+            info = client.ping(timeout=0.5)
+            print(f"supervisor pid={process.pid} generation={info['supervisor_generation']}")
+            return 0
+        except SupervisorUnavailable:
+            time.sleep(0.05)
+    print("error: supervisor did not become ready within 10s", file=sys.stderr)
+    return 1
+
+
+def cmd_stop(config_path: Path) -> int:
+    from .client import SupervisorClient, SupervisorUnavailable
+
+    config = load_config(config_path)
+    try:
+        print(SupervisorClient(config.socket_path, config.state_dir).stop())
+        return 0
+    except SupervisorUnavailable as exc:
+        print(f"not running: {exc}", file=sys.stderr)
+        return 1
+
+
+def cmd_status(config_path: Path) -> int:
+    from .client import SupervisorClient, SupervisorUnavailable
+
+    config = load_config(config_path)
+    client = SupervisorClient(config.socket_path, config.state_dir)
+    try:
+        print(client.ping())
+        return 0
+    except SupervisorUnavailable as exc:
+        print(f"unreachable: {exc}", file=sys.stderr)
+        return 1
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    sub = parser.add_subparsers(dest="command", required=True)
+    for name in ("run", "start", "stop", "status"):
+        child = sub.add_parser(name)
+        child.add_argument("--config", type=Path, required=True)
+    args = parser.parse_args(argv)
+    if not identity.supports_durable_identity():
+        print(f"error: unsupported platform {sys.platform}", file=sys.stderr)
+        return 2
+    return {
+        "run": cmd_run, "start": cmd_start, "stop": cmd_stop, "status": cmd_status,
+    }[args.command](args.config)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
