@@ -6,6 +6,7 @@ from dataclasses import dataclass
 import os
 from pathlib import Path
 import signal
+import subprocess
 import time
 from typing import Callable
 
@@ -81,7 +82,32 @@ def terminate_group(pgid: int, *, term_grace: float = TERM_GRACE_SECONDS,
     return not group_exists(pgid)
 
 
-async def spawn(argv: list[str], *, root: Path, log_path: Path, env: dict) -> asyncio.subprocess.Process:
+class DetachedProcess:
+    """Async-waitable wrapper around ``subprocess.Popen`` that never kills on GC.
+
+    ``asyncio.create_subprocess_exec`` attaches a ``BaseSubprocessTransport``
+    whose ``__del__``/``close`` sends ``SIGKILL`` if the child is still running
+    when the supervisor shuts down cleanly.  Using ``subprocess.Popen`` lets a
+    detached worker outlive graceful supervisor shutdown on both Linux and macOS.
+    """
+
+    def __init__(self, popen: subprocess.Popen):
+        self._popen = popen
+        self.pid = popen.pid
+
+    @property
+    def returncode(self) -> int | None:
+        return self._popen.poll()
+
+    async def wait(self) -> int:
+        while True:
+            rc = self._popen.poll()
+            if rc is not None:
+                return rc
+            await asyncio.sleep(0.02)
+
+
+async def spawn(argv: list[str], *, root: Path, log_path: Path, env: dict) -> DetachedProcess:
     """Start a worker in its own session with output redirected straight to a file.
 
     File redirection (instead of pipes) is what makes output survive a supervisor
@@ -91,16 +117,17 @@ async def spawn(argv: list[str], *, root: Path, log_path: Path, env: dict) -> as
     fd = os.open(log_path, os.O_CREAT | os.O_WRONLY | os.O_APPEND, 0o600)
     handle = os.fdopen(fd, "wb", buffering=0)
     try:
-        return await asyncio.create_subprocess_exec(
-            *argv,
+        popen = subprocess.Popen(
+            argv,
             cwd=str(root),
-            stdin=asyncio.subprocess.DEVNULL,
+            stdin=subprocess.DEVNULL,
             stdout=handle,
             stderr=handle,
             start_new_session=True,
             close_fds=True,
             env=env,
         )
+        return DetachedProcess(popen)
     finally:
         handle.close()
 
