@@ -27,6 +27,7 @@ from __future__ import annotations
 import argparse
 import json
 from pathlib import Path
+import sqlite3
 import sys
 
 from .journal import (
@@ -40,18 +41,33 @@ class OperatorError(RuntimeError):
 
 
 def _open_journal(state_dir: Path) -> Journal:
-    """Take exclusive ownership, refusing a state dir a supervisor still holds."""
+    """Take exclusive ownership first, then verify journal health under the lock."""
     state_dir = Path(state_dir).expanduser()
-    heartbeat = Heartbeat(state_dir).read() or {}
-    if heartbeat.get("journal_healthy") is False:
-        raise OperatorError(
-            "journal is unhealthy: the last supervisor could not write to it;"
-            " refusing operator journal operations until it is repaired"
-        )
     try:
-        return Journal(state_dir)
-    except JournalError as exc:
-        raise OperatorError(str(exc)) from exc
+        journal = Journal(state_dir)
+    except (JournalError, sqlite3.Error, OSError) as exc:
+        raise OperatorError(f"journal is unhealthy or locked: {exc}") from exc
+    try:
+        heartbeat = Heartbeat(state_dir).read()
+        if heartbeat is not None and heartbeat.get("journal_healthy") is False:
+            raise OperatorError(
+                "journal is unhealthy: the last supervisor could not write to it;"
+                " refusing operator journal operations until it is repaired"
+            )
+        # Never treat a stale or missing heartbeat as proof of journal health:
+        # verify SQLite integrity and writability directly under the lock.
+        row = journal.db.execute("PRAGMA integrity_check").fetchone()
+        if row is None or row[0] != "ok":
+            raise OperatorError("journal is unhealthy: SQLite integrity check failed")
+        journal.db.execute("BEGIN IMMEDIATE")
+        journal.db.execute("ROLLBACK")
+    except OperatorError:
+        journal.close()
+        raise
+    except sqlite3.Error as exc:
+        journal.close()
+        raise OperatorError(f"journal is unhealthy: {exc}") from exc
+    return journal
 
 
 def reconcile(

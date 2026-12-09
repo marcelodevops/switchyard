@@ -164,6 +164,7 @@ class Supervisor:
         # two unresolved jobs from different generations may share a workspace.
         self.reservations: dict[Path, set[str]] = {}
         self.monitors: dict[str, asyncio.Task] = {}
+        self.unpersisted_jobs: set[str] = set()
         self.journal_healthy = True
         self.started_monotonic = time.monotonic()
         self.stop_event = asyncio.Event()
@@ -336,6 +337,7 @@ class Supervisor:
             self.journal.transition(job_id, state, reason=reason, **extra)
         except sqlite3.Error:
             self.journal_healthy = False
+            self.unpersisted_jobs.add(job_id)
             return False
         return True
 
@@ -494,20 +496,19 @@ class Supervisor:
             raise ProtocolError("spawn_failed", f"worker could not be started: {exc}") from exc
         ident = identity.capture(process.pid, tag)
         if ident is None:
-            # Without a complete identity the launch can never be verified, so it
-            # must not be reported as running.  The child is our own unreaped
-            # process, so its group id cannot have been recycled yet.
-            await asyncio.to_thread(terminate_group, process.pid)
-            await self._reap(process)
+            # Without a complete identity the launch cannot be verified, so we
+            # must never signal the process group without verification.  Report
+            # uncertainty and keep the workspace quarantined.
             self._finish(
                 job_id, root, "unknown",
                 reason="worker identity incomplete (missing launch tag or start"
-                       " token); launch not adopted and not replayed",
+                       " token); termination unverified, launch not adopted and"
+                       " not replayed",
             )
             raise ProtocolError(
                 "identity_unverified",
-                f"worker {job_id} could not be identified; it was terminated and its"
-                " launch state is unknown (workspace quarantined)",
+                f"worker {job_id} could not be identified; termination unverified"
+                " and its launch state is unknown (workspace quarantined)",
             )
         try:
             self.journal.transition(
@@ -519,12 +520,19 @@ class Supervisor:
         except sqlite3.Error as exc:
             # Never advertise a running job that the journal does not contain.
             self.journal_healthy = False
-            await asyncio.to_thread(terminate_group, process.pid)
-            await self._reap(process)
+            self.unpersisted_jobs.add(job_id)
+            gone = await asyncio.to_thread(
+                terminate_group, process.pid, verify=ident.verify
+            )
+            if gone:
+                await self._reap(process)
+                status = "was terminated"
+            else:
+                status = "termination could not be established"
             raise ProtocolError(
                 "journal_unavailable",
-                f"journal write failed after launch: {exc}; worker {job_id} was"
-                " terminated and its launch state is unknown (workspace quarantined)",
+                f"journal write failed after launch: {exc}; worker {job_id}"
+                f" {status} and its launch state is unknown (workspace quarantined)",
             ) from exc
         self._track(job_id, asyncio.create_task(
             self._monitor(job_id, root, process, ident, deadline_at)
@@ -594,6 +602,7 @@ class Supervisor:
         except sqlite3.Error:
             # Never advertise a state or release a workspace without a commit.
             self.journal_healthy = False
+            self.unpersisted_jobs.add(job_id)
             return
         if state in ("succeeded", "failed"):
             self._release(root, job_id)
@@ -612,6 +621,11 @@ class Supervisor:
                 "unknown job; a missing or forgotten id does not prove no work happened",
             )
         if forget:
+            if row["job_id"] in self.unpersisted_jobs:
+                raise ProtocolError(
+                    "unresolved_job",
+                    f"refusing to forget job {job_id} whose latest transition was not persisted",
+                )
             # The journal enforces "resolved only"; unknown, interrupted and
             # orphaned jobs must be reconciled by an operator first.
             try:
@@ -620,6 +634,12 @@ class Supervisor:
                 raise ProtocolError("unresolved_job", str(exc)) from exc
             self._release(Path(row["root"]), job_id)
         return self._payload(row, offset)
+
+    def _effective_job_state(self, row) -> tuple[str, bool, str]:
+        last_durable_state = row["state"]
+        state_persisted = row["job_id"] not in self.unpersisted_jobs
+        effective_state = "unknown" if not state_persisted else last_durable_state
+        return effective_state, state_persisted, last_durable_state
 
     def _payload(self, row, offset: int) -> dict:
         log_path = Path(row["log_path"])
@@ -633,17 +653,19 @@ class Supervisor:
             except OSError:
                 chunk = b""
         next_offset = offset + len(chunk)
+        effective_state, state_persisted, last_durable_state = self._effective_job_state(row)
         ident = identity.identity_from_row(
             row["worker_pid"], row["worker_start"], row["worker_tag"]
         )
         worker_alive = bool(
-            row["state"] == "running" and ident is not None and ident.verify()
+            effective_state == "running" and ident is not None and ident.verify()
         )
         return {
             "job_id": row["job_id"],
             "worker": row["worker"],
             "workspace": row["workspace"],
-            "state": row["state"],
+            "state": effective_state,
+            "last_durable_state": last_durable_state,
             "output_chunk": chunk.decode("utf-8", "replace"),
             "offset": offset,
             "next_offset": next_offset,
@@ -661,9 +683,9 @@ class Supervisor:
                 "pid": row["worker_pid"], "start_token": row["worker_start"],
             } if row["worker_pid"] else None,
             "verified": False,
-            # False once any journal write failed: the state shown is then the
-            # last durably recorded one, not a claim about the running process.
-            "state_persisted": self.journal_healthy,
+            # False when this job's latest transition failed to persist:
+            # effective state is reported as "unknown" alongside last_durable_state.
+            "state_persisted": state_persisted,
             "journal_healthy": self.journal_healthy,
             "supervisor_generation": row["generation"],
             "current_generation": self.generation,
@@ -671,20 +693,25 @@ class Supervisor:
         }
 
     def _list(self) -> dict:
+        jobs = []
+        for row in self.journal.visible():
+            effective_state, state_persisted, last_durable_state = (
+                self._effective_job_state(row)
+            )
+            jobs.append({
+                "job_id": row["job_id"],
+                "worker": row["worker"],
+                "workspace": row["workspace"],
+                "state": effective_state,
+                "state_persisted": state_persisted,
+                "last_durable_state": last_durable_state,
+                "acknowledged": bool(row["acknowledged"]),
+                "created_at": row["created_at"],
+                "updated_at": row["updated_at"],
+                "total_bytes": log_size(Path(row["log_path"])),
+            })
         return {
-            "jobs": [
-                {
-                    "job_id": row["job_id"],
-                    "worker": row["worker"],
-                    "workspace": row["workspace"],
-                    "state": row["state"],
-                    "acknowledged": bool(row["acknowledged"]),
-                    "created_at": row["created_at"],
-                    "updated_at": row["updated_at"],
-                    "total_bytes": log_size(Path(row["log_path"])),
-                }
-                for row in self.journal.visible()
-            ],
+            "jobs": jobs,
             "journal_healthy": self.journal_healthy,
             "supervisor_generation": self.generation,
         }
@@ -699,7 +726,7 @@ class Supervisor:
             if row is None or row["forgotten"]:
                 raise ProtocolError("unknown_job", "unknown job id")
             payload = self._payload(row, offset)
-            if row["state"] in TERMINAL or time.monotonic() >= deadline:
+            if payload["state"] in TERMINAL or time.monotonic() >= deadline:
                 return payload
             await asyncio.sleep(0.025)
 
