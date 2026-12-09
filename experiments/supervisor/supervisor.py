@@ -522,7 +522,7 @@ class Supervisor:
             self.journal_healthy = False
             self.unpersisted_jobs.add(job_id)
             gone = await asyncio.to_thread(
-                terminate_group, process.pid, verify=ident.verify
+                terminate_group, process.pid, verify=ident.verify, reap=process.poll
             )
             if gone:
                 await self._reap(process)
@@ -565,7 +565,7 @@ class Supervisor:
             # never be signalled by accident.  Every wait below is bounded.
             gone = (
                 await asyncio.to_thread(
-                    terminate_group, process.pid, verify=ident.verify
+                    terminate_group, process.pid, verify=ident.verify, reap=process.poll
                 )
                 if ident is not None else False
             )

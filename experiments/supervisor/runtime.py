@@ -46,7 +46,8 @@ def group_exists(pgid: int) -> bool:
 
 def terminate_group(pgid: int, *, term_grace: float = TERM_GRACE_SECONDS,
                     kill_grace: float = KILL_GRACE_SECONDS,
-                    verify: Callable[[], bool] | None = None) -> bool:
+                    verify: Callable[[], bool] | None = None,
+                    reap: Callable[[], object] | None = None) -> bool:
     """SIGTERM then SIGKILL the whole process group; True when no member remains.
 
     Every wait is bounded by ``term_grace`` then ``kill_grace``, so a caller can
@@ -76,9 +77,13 @@ def terminate_group(pgid: int, *, term_grace: float = TERM_GRACE_SECONDS,
             return False
         deadline = time.monotonic() + grace
         while time.monotonic() < deadline:
+            if reap is not None:
+                reap()
             if not group_exists(pgid):
                 return True
             time.sleep(0.02)
+    if reap is not None:
+        reap()
     return not group_exists(pgid)
 
 
@@ -97,6 +102,9 @@ class DetachedProcess:
 
     @property
     def returncode(self) -> int | None:
+        return self._popen.poll()
+
+    def poll(self) -> int | None:
         return self._popen.poll()
 
     async def wait(self) -> int:
