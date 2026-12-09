@@ -89,7 +89,9 @@ async def test_unavailable_worker_and_removed_workspace(tmp_path):
 async def test_dispatch_server_separate_tool_surface(tmp_path):
     bridge, _, _ = setup(tmp_path)
     tools = await build_server(bridge).list_tools()
-    assert {t.name for t in tools} == {"dispatch_targets", "dispatch_submit", "dispatch_result", "dispatch_jobs"}
+    assert {t.name for t in tools} == {
+        "dispatch_targets", "dispatch_submit", "dispatch_result", "dispatch_jobs", "dispatch_reconcile",
+    }
     submit = next(t for t in tools if t.name == "dispatch_submit")
     assert submit.annotations.read_only_hint is False
     assert set(submit.input_schema["properties"]) == {"worker", "workspace", "prompt"}
