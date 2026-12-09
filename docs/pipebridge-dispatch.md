@@ -44,9 +44,18 @@ session before expecting dispatch. This PR does not edit global configuration.
    independent review; successful worker execution is not verified task completion.
 4. `dispatch_jobs()` lists recoverable job IDs, states and timestamps, including
    jobs whose submit response was lost.
-5. `dispatch_result(job_id, forget=true)` hides a succeeded/failed result from
-   normal polling and frees capacity, but retains its journal evidence. Active
-   and unresolved jobs cannot be forgotten.
+5. `dispatch_result(job_id, forget=true)` hides a succeeded/failed/reconciled
+   result from normal polling and frees capacity, but retains its journal
+   evidence. Active and unresolved (`unknown`, `interrupted`, `orphaned`) jobs
+   cannot be forgotten.
+6. `dispatch_reconcile(job_id, decision, evidence, reason)` performs explicit,
+   operator-controlled reconciliation for `unknown`, `interrupted`, or `orphaned`
+   jobs. Allowed decisions are `confirmed_stopped`, `abandoned`, and
+   `completed_externally`. Non-empty documented `evidence` and `reason` are
+   required. The workspace quarantine is released only after the SQLite
+   reconciliation transaction commits. Reconciliation never retries execution and
+   does not mark task completion as independently verified (`verified` remains
+   `false`).
 
 Only startup-approved aliases can select a directory. Symlink aliases resolve
 to the same busy key. Simultaneous requests to that worktree are rejected.
@@ -87,10 +96,14 @@ Their workers may still be executing, may have exited, or may never have
 started. An interrupted invocation is also unresolved because descendant
 cleanup is not guaranteed. Both quarantine the original canonical worktree,
 even if its configured alias changes. No job is replayed automatically.
-Confirmed orphan detection, heartbeats, and explicit operator reconciliation
-are subsequent increments. Until reconciliation exists, unresolved worktrees
-remain blocked; do not delete the database or switch databases to bypass
-this safeguard. Inspect the processes, workspace and Git evidence first.
+Confirmed orphan detection and heartbeats remain subsequent increments.
+For `unknown`, `interrupted`, and `orphaned` jobs, use `dispatch_reconcile`
+only after inspecting local processes, workspace files, and Git state and
+recording concrete evidence. Do not delete the database or switch databases to
+bypass quarantine. Reconciliation is rejected for active (`queued`/`running`)
+jobs, already-reconciled jobs, terminal (`succeeded`/`failed`) jobs, missing/empty
+evidence, or when `journal_healthy` is `false`. Original job assignments,
+transition history, and worker reports are preserved in the journal.
 
 The file persists prompts and bounded worker reports, including forgotten
 records. Keep it out of Git, shared folders, and logs; do not send secrets
@@ -157,8 +170,9 @@ codex mcp get switchyard-dispatch
 ```
 
 Open a new Desktop conversation using that local Mac host and confirm
-`dispatch_targets`, `dispatch_submit`, `dispatch_jobs`, and `dispatch_result` are actually
-present. A cloud-hosted session or browser conversation does not automatically
+`dispatch_targets`, `dispatch_submit`, `dispatch_jobs`, `dispatch_result`, and
+`dispatch_reconcile` are actually present. A cloud-hosted session or browser
+conversation does not automatically
 inherit local tools. Registering a server is not proof that the current chat
 can call it. Do not expose an unauthenticated HTTP dispatch server to bridge
 that gap.
