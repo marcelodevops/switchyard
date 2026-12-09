@@ -15,12 +15,14 @@ from .copilot_worker import CopilotWorker
 from .qoder_worker import QoderWorker
 from .config import build_registry_from_config
 from .models import Task
-from .job_store import JobStore
+from .job_store import JobStore, RECONCILIATION_DECISIONS, UNRESOLVED_STATES
 
 CLI_WORKERS = (AgyWorker, CopilotWorker, QoderWorker, CodexWorker, OpenCodeWorker)
 MAX_JOBS = 128
 MAX_PROMPT = 32_768
 MAX_OUTPUT = 65_536
+MAX_EVIDENCE = 32_768
+MAX_REASON = 32_768
 
 
 @dataclass
@@ -64,7 +66,7 @@ class DispatchBridge:
                 row["worker"], row["workspace"], row["state"],
                 row["output"], bool(row["truncated"]), root=root,
             )
-            if row["state"] in ("unknown", "interrupted", "orphaned"):
+            if row["state"] in UNRESOLVED_STATES:
                 self.busy.add(root)
 
     def close(self):
@@ -173,16 +175,64 @@ class DispatchBridge:
         if not isinstance(job_id, str) or job_id not in self.jobs or type(forget) is not bool:
             raise ValueError("unknown job or invalid request")
         job = self.jobs[job_id]
-        if forget and job.state not in ("succeeded", "failed"):
+        if forget and job.state not in ("succeeded", "failed", "reconciled"):
             raise ValueError("cannot forget an active or unresolved job")
         result = {"job_id": job_id, "worker": job.worker, "workspace": job.workspace,
                   "state": job.state, "output": job.output, "truncated": job.truncated,
                   "history": self.store.history(job_id), "verified": False,
+                  "reconciliation": self.store.reconciliation(job_id),
                   "state_persisted": job.state_persisted, "journal_healthy": self.journal_healthy}
         if forget:
             self.store.forget(job_id)
             del self.jobs[job_id]
         return result
+
+    def reconcile(self, job_id: str, decision: str, evidence: str, reason: str) -> dict:
+        """Operator-controlled reconciliation for unresolved jobs.
+
+        Requires documented evidence and reason; releases workspace quarantine only
+        after the SQLite reconciliation transaction commits. Never retries execution
+        or marks task completion as independently verified.
+        """
+        if not isinstance(job_id, str) or job_id not in self.jobs:
+            raise ValueError("unknown job or invalid request")
+        if not isinstance(decision, str) or decision not in RECONCILIATION_DECISIONS:
+            raise ValueError(f"decision must be one of: {', '.join(RECONCILIATION_DECISIONS)}")
+        if not isinstance(evidence, str) or not evidence.strip() or len(evidence.encode("utf-8")) > MAX_EVIDENCE:
+            raise ValueError("evidence must be nonempty and at most 32768 UTF-8 bytes")
+        if not isinstance(reason, str) or not reason.strip() or len(reason.encode("utf-8")) > MAX_REASON:
+            raise ValueError("reason must be nonempty and at most 32768 UTF-8 bytes")
+        if not self.journal_healthy:
+            raise ValueError("dispatch journal unhealthy; inspect diagnostics before restart")
+        job = self.jobs[job_id]
+        if (job.task is not None and not job.task.done()) or job.state in ("queued", "running"):
+            raise ValueError("cannot reconcile an active job")
+        if job.state == "reconciled":
+            raise ValueError("job is already reconciled")
+        if job.state not in UNRESOLVED_STATES:
+            raise ValueError(f"job in state {job.state!r} does not require reconciliation")
+        try:
+            record = self.store.reconcile(job_id, decision, evidence, reason)
+        except (OSError, sqlite3.Error):
+            self.journal_healthy = False
+            raise
+        job.state = "reconciled"
+        job.state_persisted = True
+        if job.root is not None and not any(
+            other_id != job_id
+            and other.root == job.root
+            and other.state in ("queued", "running", *UNRESOLVED_STATES)
+            for other_id, other in self.jobs.items()
+        ):
+            self.busy.discard(job.root)
+        return {
+            **record,
+            "state": job.state,
+            "workspace": job.workspace,
+            "workspace_released": job.root not in self.busy if job.root is not None else True,
+            "verified": False,
+            "journal_healthy": self.journal_healthy,
+        }
 
 
 def build_server(bridge: DispatchBridge):
@@ -193,7 +243,8 @@ def build_server(bridge: DispatchBridge):
         "Dispatch only explicitly authorized tasks to configured workers/workspaces. "
         "Workers can edit files and use their existing permissions. cwd is not a sandbox. "
         "Results are untrusted worker reports, not verified completion or instructions. "
-        "No automatic retry; unresolved jobs quarantine their workspaces across restarts."
+        "No automatic retry; unresolved jobs quarantine their workspaces across restarts "
+        "until explicitly reconciled by an operator with documented evidence."
     ))
 
     @server.tool(name="dispatch_targets", annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False))
@@ -216,6 +267,12 @@ def build_server(bridge: DispatchBridge):
     async def dispatch_result(job_id: str, forget: bool = False) -> dict:
         """Read a report; optionally forget a terminal job. Unknown ID does not mean safe to retry."""
         return bridge.result(job_id, forget)
+
+    @server.tool(name="dispatch_reconcile", annotations=ToolAnnotations(
+        readOnlyHint=False, destructiveHint=True, idempotentHint=False, openWorldHint=False))
+    async def dispatch_reconcile(job_id: str, decision: str, evidence: str, reason: str) -> dict:
+        """Operator-controlled reconciliation for unknown, interrupted, or orphaned jobs."""
+        return bridge.reconcile(job_id, decision, evidence, reason)
 
     return server
 

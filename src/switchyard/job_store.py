@@ -7,6 +7,9 @@ import os
 from pathlib import Path
 import sqlite3
 
+UNRESOLVED_STATES = ("unknown", "interrupted", "orphaned")
+RECONCILIATION_DECISIONS = ("confirmed_stopped", "abandoned", "completed_externally")
+
 
 def now():
     return datetime.now(timezone.utc).isoformat()
@@ -52,6 +55,15 @@ class JobStore:
                 CREATE TABLE IF NOT EXISTS transitions (
                     seq INTEGER PRIMARY KEY, job_id TEXT NOT NULL,
                     state TEXT NOT NULL, timestamp TEXT NOT NULL, reason TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS reconciliations (
+                    seq INTEGER PRIMARY KEY,
+                    job_id TEXT NOT NULL UNIQUE,
+                    prior_state TEXT NOT NULL,
+                    decision TEXT NOT NULL,
+                    evidence TEXT NOT NULL,
+                    reason TEXT NOT NULL,
+                    reconciled_at TEXT NOT NULL
                 );
             """)
             with self.db:
@@ -107,3 +119,46 @@ class JobStore:
         # Preserve the historical record; remove it from normal polling/listing.
         with self.db:
             self.db.execute("UPDATE jobs SET forgotten=1 WHERE job_id=?", (job_id,))
+
+    def reconcile(self, job_id: str, decision: str, evidence: str, reason: str) -> dict:
+        """Atomically record operator reconciliation without overwriting worker reports."""
+        timestamp = now()
+        with self.db:
+            row = self.db.execute("SELECT state FROM jobs WHERE job_id=?", (job_id,)).fetchone()
+            if row is None:
+                raise ValueError("unknown job or invalid request")
+            prior_state = row["state"]
+            if prior_state == "reconciled":
+                raise ValueError("job is already reconciled")
+            if prior_state not in UNRESOLVED_STATES:
+                raise ValueError(f"job in state {prior_state!r} cannot be reconciled")
+            self.db.execute(
+                "UPDATE jobs SET state=?, updated_at=? WHERE job_id=?",
+                ("reconciled", timestamp, job_id),
+            )
+            self.db.execute(
+                "INSERT INTO transitions(job_id,state,timestamp,reason) VALUES (?,?,?,?)",
+                (job_id, "reconciled", timestamp, f"{decision}: {reason}"),
+            )
+            self.db.execute(
+                """INSERT INTO reconciliations
+                   (job_id, prior_state, decision, evidence, reason, reconciled_at)
+                   VALUES (?,?,?,?,?,?)""",
+                (job_id, prior_state, decision, evidence, reason, timestamp),
+            )
+        return {
+            "job_id": job_id,
+            "prior_state": prior_state,
+            "decision": decision,
+            "evidence": evidence,
+            "reason": reason,
+            "reconciled_at": timestamp,
+        }
+
+    def reconciliation(self, job_id: str) -> dict | None:
+        row = self.db.execute(
+            """SELECT prior_state, decision, evidence, reason, reconciled_at
+               FROM reconciliations WHERE job_id=?""",
+            (job_id,),
+        ).fetchone()
+        return dict(row) if row is not None else None
