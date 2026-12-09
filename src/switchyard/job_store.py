@@ -22,14 +22,21 @@ class JobStore:
     def __init__(self, path: Path):
         path = path.expanduser().resolve()
         path.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
-        self.lock = os.fdopen(os.open(path, os.O_CREAT | os.O_RDWR, 0o600), "r+b")
+        lock_path = Path(f"{path}.lock")
+        self.lock = os.fdopen(os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600), "r+b")
         try:
             if os.fstat(self.lock.fileno()).st_mode & 0o077:
-                raise ValueError("job database must be private (chmod 600)")
+                raise ValueError("job database lock must be private (chmod 600)")
             try:
                 fcntl.flock(self.lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError as exc:
                 raise ValueError("another dispatch server owns this job database") from exc
+            db_fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
+            try:
+                if os.fstat(db_fd).st_mode & 0o077:
+                    raise ValueError("job database must be private (chmod 600)")
+            finally:
+                os.close(db_fd)
             self.db = sqlite3.connect(path)
             self.db.row_factory = sqlite3.Row
             self.db.execute("PRAGMA synchronous=FULL")
