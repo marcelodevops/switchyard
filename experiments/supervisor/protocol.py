@@ -12,8 +12,11 @@ VERSION = 1
 MAX_REQUEST_BYTES = 65_536
 MAX_PROMPT_BYTES = 32_768
 
+#: Client-visible operations.  Deliberately excludes any way to clear a
+#: quarantined workspace: reconciliation is an operator action on the journal
+#: (``experiments.supervisor.operator``), not something a client can do.
 OPS = frozenset({
-    "ping", "targets", "submit", "result", "list", "wait", "acknowledge", "stop",
+    "ping", "targets", "submit", "result", "list", "wait", "stop",
 })
 
 

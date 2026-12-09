@@ -26,7 +26,7 @@ def test_start_token_distinguishes_different_processes():
 def test_capture_returns_none_for_an_exited_process():
     proc = subprocess.Popen([sys.executable, "-c", "pass"])
     proc.wait()
-    assert identity.capture(proc.pid) is None
+    assert identity.capture(proc.pid, "tag") is None
 
 
 def test_liveness_is_not_identity():
@@ -59,11 +59,20 @@ def test_environment_tag_binds_identity_to_the_launch():
 
 
 def test_identity_from_row_rejects_incomplete_records():
+    """Every fact is mandatory, including the per-launch tag: a pid plus start
+    token alone can be forged by a reused pid inside the clock granularity."""
     assert identity.identity_from_row(None, None, None) is None
-    assert identity.identity_from_row(0, "x", None) is None
-    assert identity.identity_from_row(10, "", None) is None
-    assert identity.identity_from_row(10, "x", None) == identity.ProcessIdentity(10, "x", None)
-    assert identity.identity_from_row(10, "x", "") == identity.ProcessIdentity(10, "x", None)
+    assert identity.identity_from_row(0, "x", "tag") is None
+    assert identity.identity_from_row(10, "", "tag") is None
+    assert identity.identity_from_row(10, "x", None) is None
+    assert identity.identity_from_row(10, "x", "") is None
+    assert identity.identity_from_row(10, "x", "tag") == identity.ProcessIdentity(10, "x", "tag")
+    assert identity.capture(os.getpid(), None) is None
+    assert identity.capture(os.getpid(), "") is None
+    assert identity.ProcessIdentity(os.getpid(), identity.start_token(os.getpid()))
+    assert identity.ProcessIdentity(
+        os.getpid(), identity.start_token(os.getpid())
+    ).verify() is False
 
 
 def test_environment_tag_of_missing_process_is_none():

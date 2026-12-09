@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import signal
 import time
+from typing import Callable
 
 PROMPT_PLACEHOLDER = "{prompt}"
 TERM_GRACE_SECONDS = 2.0
@@ -43,14 +44,28 @@ def group_exists(pgid: int) -> bool:
 
 
 def terminate_group(pgid: int, *, term_grace: float = TERM_GRACE_SECONDS,
-                    kill_grace: float = KILL_GRACE_SECONDS) -> bool:
+                    kill_grace: float = KILL_GRACE_SECONDS,
+                    verify: Callable[[], bool] | None = None) -> bool:
     """SIGTERM then SIGKILL the whole process group; True when no member remains.
+
+    Every wait is bounded by ``term_grace`` then ``kill_grace``, so a caller can
+    never block forever on a worker that ignores signals.
+
+    ``verify`` closes the identity/signal race as far as POSIX allows: it is
+    called *before the first signal*, which is the only moment at which a stale
+    pgid could still be reused by an unrelated process.  If it returns False
+    nothing is signalled and False is returned (fail closed).  Once the group
+    has been proven ours, its id cannot be recycled while any member is alive,
+    so the later SIGKILL does not need to re-verify a leader that may already
+    be a zombie.
 
     Only group members are reachable.  A descendant that called ``setsid``
     escaped the group and is not tracked (documented limitation).
     """
     if not group_exists(pgid):
         return True
+    if verify is not None and not verify():
+        return False
     for sig, grace in ((signal.SIGTERM, term_grace), (signal.SIGKILL, kill_grace)):
         try:
             os.killpg(pgid, sig)

@@ -33,15 +33,19 @@ import tomllib
 import uuid
 
 from . import identity
-from .journal import Journal, JournalError, Heartbeat, TERMINAL
+from .journal import Journal, JournalError, Heartbeat, TERMINAL, UNRESOLVED
 from .protocol import (
     MAX_PROMPT_BYTES, ProtocolError, decode_request, encode_error, encode_ok,
     require_bool, require_float, require_int, require_str,
 )
-from .runtime import WorkerSpec, build_argv, log_size, spawn, terminate_group
+from .runtime import (
+    WorkerSpec, build_argv, group_exists, log_size, spawn, terminate_group,
+)
 
 MAX_CHUNK = 65_536
 MAX_WAIT = 30.0
+#: Upper bound for reaping a child that has already been signalled.
+TERMINATION_WAIT = 5.0
 SOCKET_PATH_LIMIT = 100  # macOS sun_path is 104 bytes including NUL
 
 
@@ -207,15 +211,18 @@ class Supervisor:
                 await self._heartbeat_task
             except (asyncio.CancelledError, Exception):
                 pass
-        self.heartbeat.write({
-            "generation": self.generation, "pid": os.getpid(),
-            "start_token": self.start_token, "state": "stopped",
-        })
         self.config.socket_path.unlink(missing_ok=True)
         try:
             self.journal.close_generation(self.generation, "supervisor stopped; workers left running")
         except sqlite3.Error:
             self.journal_healthy = False
+        # Written last: the operator CLI refuses journal operations when the last
+        # supervisor could not write, so this must report the final health.
+        self.heartbeat.write({
+            "generation": self.generation, "pid": os.getpid(),
+            "start_token": self.start_token, "state": "stopped",
+            "journal_healthy": self.journal_healthy,
+        })
         self.journal.close()
 
     def _write_token(self) -> None:
@@ -237,6 +244,7 @@ class Supervisor:
                     1 for job_id in self.monitors
                 ),
                 "uptime_seconds": round(time.monotonic() - self.started_monotonic, 3),
+                "journal_healthy": self.journal_healthy,
             })
             await asyncio.sleep(interval)
 
@@ -268,9 +276,11 @@ class Supervisor:
           -> adopt (keep monitoring, keep the workspace quarantined).
         * ``running`` without verification: ``unknown``, workspace quarantined,
           output preserved.  No new worker is started.
-        * ``unknown`` from an earlier generation: already unresolved, so only
-          its reservation is rebuilt.  Quarantine must survive every restart,
-          not just the first one after the crash that produced it.
+        * ``unknown``/``interrupted``/``orphaned`` from an earlier generation:
+          already unresolved, so only the reservation is rebuilt.  Quarantine
+          must survive every restart, not just the first one after the crash
+          that produced it, and an interrupted or orphaned job is never released
+          without operator reconciliation.
 
         Reservations are reconstructed from the journal, never from in-memory
         state, and each one stays bound to the job id that owns it.
@@ -278,24 +288,31 @@ class Supervisor:
         for row in self.journal.reservations():
             job_id = row["job_id"]
             root = Path(row["root"])
+            # Reserve before anything else can fail: an unresolved workspace is
+            # never silently freed by a recovery error.
             self._reserve(root, job_id)
-            if row["state"] == "unknown":
+            state = row["state"]
+            if state in UNRESOLVED:
+                # Settled but unproven.  No transition, no signal, no replay;
+                # only an operator reconciliation releases the reservation.
                 continue
-            if row["state"] == "queued":
-                self.journal.transition(
+            if state == "queued":
+                self._recover_transition(
                     job_id, "unknown",
-                    reason="supervisor stopped before worker identity was recorded;"
-                           " launch state ambiguous, not replayed",
+                    "supervisor stopped before worker identity was recorded;"
+                    " launch state ambiguous, not replayed",
                 )
                 continue
             ident = identity.identity_from_row(
                 row["worker_pid"], row["worker_start"], row["worker_tag"]
             )
             if ident is not None and ident.verify():
-                self.journal.transition(
-                    job_id, "running", generation=self.generation,
-                    reason="adopted after supervisor restart; worker identity verified",
-                )
+                if not self._recover_transition(
+                    job_id, "running",
+                    "adopted after supervisor restart; worker identity verified",
+                    generation=self.generation,
+                ):
+                    continue  # unrecorded adoption: keep the quarantine, do nothing
                 deadline_at = row["deadline_at"] or (
                     time.time() + self.config.default_timeout
                 )
@@ -303,21 +320,32 @@ class Supervisor:
                     self._adopt(job_id, root, ident, deadline_at)
                 ))
             else:
-                self.journal.transition(
+                self._recover_transition(
                     job_id, "unknown",
-                    reason="worker identity unverified after restart;"
-                           " outcome unknown, not replayed",
+                    "worker identity unverified after restart;"
+                    " outcome unknown, not replayed",
                 )
+
+    def _recover_transition(self, job_id, state, reason, **extra) -> bool:
+        """Persist a recovery transition; False when the journal cannot record it.
+
+        A failed write leaves the reservation in place: an unrecorded transition
+        is not evidence that anything was adopted or completed.
+        """
+        try:
+            self.journal.transition(job_id, state, reason=reason, **extra)
+        except sqlite3.Error:
+            self.journal_healthy = False
+            return False
+        return True
 
     async def _adopt(self, job_id: str, root: Path, ident, deadline_at: float) -> None:
         """Watch a worker we did not start.  Exit status is unknowable (no waitpid)."""
         while True:
             await asyncio.sleep(0.2)
             if time.time() > deadline_at:
-                verified = ident.verify()
-                gone = (
-                    await asyncio.to_thread(terminate_group, ident.pid)
-                    if verified else False
+                gone = await asyncio.to_thread(
+                    terminate_group, ident.pid, verify=ident.verify
                 )
                 self._finish(
                     job_id, root, "unknown",
@@ -397,8 +425,6 @@ class Supervisor:
             return self._list()
         if op == "wait":
             return await self._wait(args)
-        if op == "acknowledge":
-            return self._acknowledge(args)
         if op == "stop":
             asyncio.get_running_loop().call_later(0.05, self.stop_event.set)
             return {"generation": self.generation, "stopping": True}
@@ -467,19 +493,50 @@ class Supervisor:
             self._finish(job_id, root, "failed", reason=f"worker failed to start: {exc}")
             raise ProtocolError("spawn_failed", f"worker could not be started: {exc}") from exc
         ident = identity.capture(process.pid, tag)
+        if ident is None:
+            # Without a complete identity the launch can never be verified, so it
+            # must not be reported as running.  The child is our own unreaped
+            # process, so its group id cannot have been recycled yet.
+            await asyncio.to_thread(terminate_group, process.pid)
+            await self._reap(process)
+            self._finish(
+                job_id, root, "unknown",
+                reason="worker identity incomplete (missing launch tag or start"
+                       " token); launch not adopted and not replayed",
+            )
+            raise ProtocolError(
+                "identity_unverified",
+                f"worker {job_id} could not be identified; it was terminated and its"
+                " launch state is unknown (workspace quarantined)",
+            )
         try:
             self.journal.transition(
                 job_id, "running", pgid=process.pid, worker_pid=process.pid,
-                worker_start=ident.start_token if ident else None,
+                worker_start=ident.start_token,
                 worker_tag=tag, generation=self.generation,
                 reason="launched in a new session; supervisor monitoring",
             )
-        except sqlite3.Error:
+        except sqlite3.Error as exc:
+            # Never advertise a running job that the journal does not contain.
             self.journal_healthy = False
+            await asyncio.to_thread(terminate_group, process.pid)
+            await self._reap(process)
+            raise ProtocolError(
+                "journal_unavailable",
+                f"journal write failed after launch: {exc}; worker {job_id} was"
+                " terminated and its launch state is unknown (workspace quarantined)",
+            ) from exc
         self._track(job_id, asyncio.create_task(
             self._monitor(job_id, root, process, ident, deadline_at)
         ))
         return {"job_id": job_id, "state": "running", "deadline_at": deadline_at}
+
+    async def _reap(self, process) -> None:
+        """Bounded wait for an already-signalled child; never block forever."""
+        try:
+            await asyncio.wait_for(process.wait(), timeout=TERMINATION_WAIT)
+        except Exception:
+            pass
 
     async def _monitor(self, job_id: str, root: Path, process, ident, deadline_at: float) -> None:
         timed_out = False
@@ -497,13 +554,14 @@ class Supervisor:
             return
         if timed_out:
             # Only kill a group whose leader still verifies: a reused pgid must
-            # never be signalled by accident.
-            verified = ident is not None and ident.verify()
-            gone = await asyncio.to_thread(terminate_group, process.pid) if verified else False
-            try:
-                await process.wait()
-            except Exception:
-                pass
+            # never be signalled by accident.  Every wait below is bounded.
+            gone = (
+                await asyncio.to_thread(
+                    terminate_group, process.pid, verify=ident.verify
+                )
+                if ident is not None else False
+            )
+            await self._reap(process)
             self._finish(
                 job_id, root, "failed" if gone else "unknown", exit_code=process.returncode,
                 reason=("execution deadline exceeded; process group terminated"
@@ -513,6 +571,16 @@ class Supervisor:
             return
         exit_code = process.returncode
         state = "succeeded" if exit_code == 0 else "failed"
+        if group_exists(process.pid):
+            # The leader exited but its group did not: descendants can still be
+            # writing.  Release nothing until an operator proves it is safe.
+            self._finish(
+                job_id, root, "orphaned", exit_code=exit_code,
+                reason=f"worker exited with code {exit_code} while descendants remain"
+                       " active in its process group; workspace quarantined,"
+                       " not replayed",
+            )
+            return
         self._finish(
             job_id, root, state, exit_code=exit_code,
             reason=f"worker exited with code {exit_code};"
@@ -527,9 +595,10 @@ class Supervisor:
             # Never advertise a state or release a workspace without a commit.
             self.journal_healthy = False
             return
-        if state in ("succeeded", "failed", "interrupted"):
+        if state in ("succeeded", "failed"):
             self._release(root, job_id)
-        # "unknown" keeps the workspace quarantined until operator acknowledgement.
+        # unknown / interrupted / orphaned keep the workspace quarantined until an
+        # operator reconciliation commit resolves them.  Never release on doubt.
 
     # -- read paths --------------------------------------------------------
     def _result(self, args: dict) -> dict:
@@ -543,8 +612,8 @@ class Supervisor:
                 "unknown job; a missing or forgotten id does not prove no work happened",
             )
         if forget:
-            # The journal enforces "resolved only"; unknown/interrupted jobs must
-            # be acknowledged, which is the auditable way to release quarantine.
+            # The journal enforces "resolved only"; unknown, interrupted and
+            # orphaned jobs must be reconciled by an operator first.
             try:
                 self.journal.forget(job_id)
             except JournalError as exc:
@@ -585,13 +654,16 @@ class Supervisor:
             "deadline_at": row["deadline_at"],
             # Reported from the enforcement table, not derived a second time.
             "quarantined": row["job_id"] in self._holders(Path(row["root"])),
+            "reconciliation": self.journal.reconciliation(row["job_id"]),
             "acknowledged": bool(row["acknowledged"]),
             "worker_alive": worker_alive,
             "worker_identity": {
                 "pid": row["worker_pid"], "start_token": row["worker_start"],
             } if row["worker_pid"] else None,
             "verified": False,
-            "state_persisted": True,
+            # False once any journal write failed: the state shown is then the
+            # last durably recorded one, not a claim about the running process.
+            "state_persisted": self.journal_healthy,
             "journal_healthy": self.journal_healthy,
             "supervisor_generation": row["generation"],
             "current_generation": self.generation,
@@ -630,29 +702,6 @@ class Supervisor:
             if row["state"] in TERMINAL or time.monotonic() >= deadline:
                 return payload
             await asyncio.sleep(0.025)
-
-    def _acknowledge(self, args: dict) -> dict:
-        job_id = require_str(args, "job_id")
-        note = args.get("note", "")
-        if not isinstance(note, str) or len(note.encode()) > 1024:
-            raise ProtocolError("bad_args", "note must be a string of at most 1024 bytes")
-        row = self.journal.get(job_id)
-        if row is None or row["forgotten"]:
-            raise ProtocolError("unknown_job", "unknown job id")
-        if row["state"] not in ("unknown", "interrupted"):
-            raise ProtocolError(
-                "not_acknowledgeable",
-                "only unknown or interrupted jobs can be acknowledged",
-            )
-        self.journal.transition(
-            job_id, row["state"], acknowledged=1,
-            reason=f"operator acknowledged unresolved outcome: {note or 'no note'}",
-        )
-        # Release only this job's claim: other unresolved jobs on the same
-        # workspace keep their own quarantine.
-        self._release(Path(row["root"]), job_id)
-        refreshed = self.journal.get(job_id)
-        return self._payload(refreshed, 0)
 
 
 # --------------------------------------------------------------------------

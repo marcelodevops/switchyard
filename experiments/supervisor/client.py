@@ -83,9 +83,6 @@ class SupervisorClient:
             job_id=job_id, offset=offset, timeout=timeout,
         )
 
-    def acknowledge(self, job_id: str, note: str = "") -> dict:
-        return self.call("acknowledge", job_id=job_id, note=note)
-
     def stop(self) -> dict:
         return self.call("stop")
 
@@ -124,9 +121,6 @@ def main(argv: list[str] | None = None) -> int:
     wait.add_argument("job_id")
     wait.add_argument("--timeout", type=float, default=10.0)
     wait.add_argument("--offset", type=int, default=0)
-    ack = sub.add_parser("acknowledge")
-    ack.add_argument("job_id")
-    ack.add_argument("--note", default="")
     args = parser.parse_args(argv)
     if args.config is None and args.state_dir is None:
         parser.error("pass --config or --state-dir")
@@ -144,10 +138,8 @@ def main(argv: list[str] | None = None) -> int:
             payload = client.submit(args.worker, args.workspace, args.prompt)
         elif args.command == "result":
             payload = client.result(args.job_id, args.offset, args.forget)
-        elif args.command == "wait":
-            payload = client.wait(args.job_id, args.timeout, args.offset)
         else:
-            payload = client.acknowledge(args.job_id, args.note)
+            payload = client.wait(args.job_id, args.timeout, args.offset)
     except (SupervisorUnavailable, ProtocolError) as exc:
         print(json.dumps({"ok": False, "error": str(exc)}))
         return 1

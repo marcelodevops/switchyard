@@ -16,12 +16,19 @@ One long-lived supervisor process per state directory:
   connection, to any number of concurrent clients;
 - records `(pid, kernel start token, per-launch env tag)` for each worker and
   verifies all three before adopting, signalling or reporting liveness;
-- never replays a job: unresolved rows become `unknown` and quarantine the
-  workspace until an explicit `acknowledge`;
+- never replays a job: `unknown`, `interrupted` and `orphaned` rows quarantine
+  the workspace until an **operator reconciliation**, which is not a client
+  operation at all;
 - keeps a reservation per job id, not per workspace: `queued`, `running` and
-  unacknowledged `unknown` rows all hold one, they are rebuilt from the journal
-  on **every** restart, forgetting a job only drops its own claim, and only
-  `succeeded`/`failed` rows may be forgotten at all.
+  every unresolved outcome (`unknown`, `interrupted`, `orphaned`) hold one, they
+  are rebuilt from the journal on **every** restart, forgetting a job only drops
+  its own claim, and only `succeeded`/`failed`/`reconciled` rows may be
+  forgotten at all;
+- treats process identity as three facts (`pid` + kernel start token + per-launch
+  tag): a record missing any one of them is unverified and is never adopted,
+  signalled or reported as running;
+- keeps a workspace quarantined when the worker exits but descendants are still
+  active in its process group, and bounds every termination wait.
 
 ## Run it
 
@@ -57,8 +64,30 @@ python -m experiments.supervisor.client --config /tmp/sy-demo/supervisor.toml \
 ```
 
 `submit` returns immediately. `result` never waits. `wait <job_id> --timeout 5`
-is a bounded long-poll. `acknowledge <job_id> --note "..."` releases a workspace
-quarantined by an `unknown` outcome.
+is a bounded long-poll.
+
+Release a workspace quarantined by an unresolved outcome by **stopping the
+supervisor** and reconciling the journal from the local administrative CLI (it
+is deliberately not a client/MCP operation):
+
+```bash
+python -m experiments.supervisor.supervisor stop --config /tmp/sy-demo/supervisor.toml
+python -m experiments.supervisor.operator --state-dir /tmp/sy-demo/state list
+python -m experiments.supervisor.operator --state-dir /tmp/sy-demo/state reconcile \
+  --job-id <id> --decision confirmed_stopped \
+  --evidence "ps shows the worker and its group gone; git status clean" \
+  --reason "operator inspected the process tree" \
+  --confirm-worker-stopped
+python -m experiments.supervisor.supervisor start --config /tmp/sy-demo/supervisor.toml
+```
+
+Decisions: `confirmed_stopped`, `abandoned`, `completed_externally`. Non-empty
+`--evidence`, a non-empty `--reason` and explicit `--confirm-worker-stopped`
+attestation are required regardless of decision. A job is reconciled at most
+once, only while `unknown`/`interrupted`/`orphaned`, and never while the journal
+is unhealthy or a supervisor still owns it. Nothing is replayed, no outcome is
+asserted (`verified` stays `false`), and the record is forgotten from normal
+listings without deleting the audit row.
 
 Kill the supervisor with `SIGKILL` and watch the worker keep writing its log; start
 the supervisor again and `result` reports `unknown` with the full output and
@@ -72,7 +101,8 @@ Request (one line, ≤64 KiB):
 Response: `{"ok":true,"result":{...}}` or `{"ok":false,"error":{"code","message"}}`.
 
 Ops: `ping`, `targets`, `submit`, `result` (`offset`, `forget`), `list`, `wait`
-(`offset`, `timeout` ≤ 30), `acknowledge` (`note`), `stop`.
+(`offset`, `timeout` ≤ 30), `stop`. There is no client operation that releases a
+quarantined workspace; reconciliation lives in the operator CLI above.
 
 Auth: kernel peer uid must equal the supervisor's uid (Darwin `LOCAL_PEERCRED`,
 Linux `SO_PEERCRED`) **and** the request token must match the `0600` token file
@@ -104,6 +134,16 @@ Real supervisor processes, real Unix sockets, real stub executables, real
 | `test_forgetting_a_resolved_job_does_not_release_another_jobs_reservation` | forget cannot release another job |
 | `test_acknowledging_one_unresolved_job_keeps_another_jobs_reservation` | ack cannot release another job |
 | `test_running_job_cannot_be_forgotten` | unresolved jobs cannot be forgotten |
+| `test_unresolved_state_keeps_quarantine_across_restarts` | `interrupted`/`orphaned` quarantine survives restarts |
+| `test_client_protocol_cannot_clear_a_quarantined_workspace` | acknowledgement is not a client op |
+| `test_reconcile_requires_attestation_evidence_and_a_reason` | attestation + evidence + reason are mandatory |
+| `test_reconcile_rejects_repeated_and_resolved_reconciliation` | repeated/terminal reconcile rejected |
+| `test_reconcile_refuses_an_unhealthy_journal` | unhealthy journal operations rejected |
+| `test_reconciled_job_is_forgettable_but_the_audit_record_survives` | reconciled jobs are forgettable, audit kept |
+| `test_orphaned_descendants_keep_the_workspace_quarantined` | descendants keep quarantine |
+| `test_identity_requires_a_nonempty_launch_tag` | complete identity incl. launch tag |
+| `test_journal_write_failure_is_exposed_without_a_durable_state` | journal failure is not reported as a state |
+| `test_submit_fails_closed_when_the_running_transition_cannot_be_written` | no misleading `running` after a failed write |
 
 ## Deliberate limitations
 
@@ -111,6 +151,12 @@ Real supervisor processes, real Unix sockets, real stub executables, real
   watchdog, no journal rotation, no output size cap (the log file grows).
 - Linux code paths are implemented but were not exercised on a Linux host in this
   session (see ADR §10).
-- `setsid`-escaping descendants are not tracked.
-- `unknown` stays `unknown`: acknowledgement releases the workspace, it does not
-  assert that the work succeeded.
+- `setsid`-escaping descendants are not tracked; only process-group members are
+  seen, so a worker that escapes its group is reported by its own exit only.
+- Reconciliation requires stopping the supervisor (the journal `flock` is the
+  trust boundary), so recovery is unavailable for the duration.
+- A reconciled job stays `reconciled`: nothing asserts the work succeeded, and
+  the audit row is kept even after the record is forgotten from listings.
+- Residual identity/signal race: the verified pid can in principle exit between
+  verification and `killpg`. Verification runs before the first signal only, and
+  the group id cannot be recycled while any member is alive.

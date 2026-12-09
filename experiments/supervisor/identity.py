@@ -120,18 +120,33 @@ class ProcessIdentity:
         return True
 
     def verify(self) -> bool:
-        """True only if the recorded pid still refers to the recorded process."""
+        """True only if the recorded pid still refers to the recorded process.
+
+        Fails closed on an *incomplete* identity: without a non-empty launch
+        tag the pid + start token pair is the only evidence, and that pair is
+        exactly what a reused pid inside the clock granularity can fake.
+        """
+        if self.pid <= 0:
+            return False
+        if not isinstance(self.tag, str) or not self.tag:
+            return False
         if not self.is_running():
             return False
         if start_token(self.pid) != self.start_token:
             return False
-        if self.tag is not None and environment_tag(self.pid) != self.tag:
+        if environment_tag(self.pid) != self.tag:
             return False
         return True
 
 
 def capture(pid: int, tag: str | None = None) -> ProcessIdentity | None:
-    """Record identity for a live pid; None if it already exited."""
+    """Record identity for a live pid; None if it exited or the tag is unfit.
+
+    A launch without a tag is unverifiable forever, so it is refused here rather
+    than recorded as a half-identity that later looks adoptable.
+    """
+    if not isinstance(tag, str) or not tag:
+        return None
     token = start_token(pid)
     if token is None:
         return None
@@ -139,6 +154,11 @@ def capture(pid: int, tag: str | None = None) -> ProcessIdentity | None:
 
 
 def identity_from_row(pid, start, tag) -> ProcessIdentity | None:
-    if not isinstance(pid, int) or pid <= 0 or not isinstance(start, str) or not start:
+    """Rebuild a recorded identity.  Any missing fact yields ``None`` (unverified)."""
+    if not isinstance(pid, int) or pid <= 0:
         return None
-    return ProcessIdentity(pid=pid, start_token=start, tag=tag or None)
+    if not isinstance(start, str) or not start:
+        return None
+    if not isinstance(tag, str) or not tag:
+        return None
+    return ProcessIdentity(pid=pid, start_token=start, tag=tag)

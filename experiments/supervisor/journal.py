@@ -14,15 +14,29 @@ from pathlib import Path
 import sqlite3
 import time
 
-TERMINAL = frozenset({"succeeded", "failed", "interrupted", "unknown"})
-QUARANTINED = frozenset({"queued", "running", "unknown"})
+TERMINAL = frozenset({
+    "succeeded", "failed", "interrupted", "unknown", "orphaned", "reconciled",
+})
+#: An outcome that stopped being observable but is *not* established: the
+#: worker may have run, may still have descendants alive, may have half-written
+#: its workspace.  Only an operator may resolve one of these.
+UNRESOLVED = frozenset({"unknown", "interrupted", "orphaned"})
+#: Every state that still owns its workspace reservation.  Released only by an
+#: established outcome (``succeeded``/``failed``) or by operator reconciliation.
+QUARANTINED = frozenset({"queued", "running"}) | UNRESOLVED
 #: Only an outcome that is actually established may be dropped from the journal.
-FORGETTABLE = frozenset({"succeeded", "failed"})
+FORGETTABLE = frozenset({"succeeded", "failed", "reconciled"})
+#: Operator reconciliation decisions, aligned with the production CLI (PR #4).
+RECONCILIATION_DECISIONS = (
+    "confirmed_stopped", "abandoned", "completed_externally",
+)
+MAX_EVIDENCE = 32_768
+MAX_REASON = 32_768
 #: SQL predicate for "this job still owns its workspace reservation".
-#: Derived from ``QUARANTINED`` so the state model has one definition;
-#: ``acknowledged`` is the only way an unresolved outcome stops owning it.
+#: Derived from ``QUARANTINED`` so the state model has one definition; state is
+#: the only input, so a restarted supervisor rebuilds exactly the same set.
 _QUARANTINED_SQL = ",".join(f"'{state}'" for state in sorted(QUARANTINED))
-RESERVATION_SQL = f"forgotten=0 AND acknowledged=0 AND state IN ({_QUARANTINED_SQL})"
+RESERVATION_SQL = f"forgotten=0 AND state IN ({_QUARANTINED_SQL})"
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS jobs (
@@ -61,6 +75,15 @@ CREATE TABLE IF NOT EXISTS generations (
     stopped_at TEXT,
     stop_reason TEXT
 );
+CREATE TABLE IF NOT EXISTS reconciliations (
+    seq INTEGER PRIMARY KEY,
+    job_id TEXT NOT NULL UNIQUE,
+    prior_state TEXT NOT NULL,
+    decision TEXT NOT NULL,
+    evidence TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    reconciled_at TEXT NOT NULL
+);
 """
 
 
@@ -76,6 +99,15 @@ def _check_private_dir(path: Path) -> None:
     mode = path.stat().st_mode & 0o777
     if mode & 0o077:
         raise JournalError(f"state directory must be private (chmod 700): {path}")
+
+
+def _bounded_text(value, name: str, limit: int = MAX_REASON) -> str:
+    """Operator-supplied free text: non-empty, bounded, never silently trimmed."""
+    if not isinstance(value, str) or not value.strip():
+        raise JournalError(f"{name} must be a non-empty string")
+    if len(value.encode("utf-8")) > limit:
+        raise JournalError(f"{name} exceeds {limit} UTF-8 bytes")
+    return value
 
 
 class Journal:
@@ -197,10 +229,11 @@ class Journal:
     def reservations(self) -> list[sqlite3.Row]:
         """Every job that still owns a workspace reservation, oldest first.
 
-        Deliberately broader than :meth:`unresolved`: an ``unknown`` job keeps
-        its reservation across any number of supervisor restarts until an
-        operator acknowledges it.  Several jobs may legitimately hold the same
-        workspace, so callers must bind each reservation to its job id.
+        Covers ``queued``, ``running`` and every unresolved outcome
+        (``unknown``, ``interrupted``, ``orphaned``).  Such a job keeps its
+        reservation across any number of supervisor restarts until an operator
+        reconciles it.  Several jobs may legitimately hold the same workspace,
+        so callers must bind each reservation to its job id.
         """
         return self.db.execute(
             f"SELECT * FROM jobs WHERE {RESERVATION_SQL} ORDER BY created_at"
@@ -226,6 +259,74 @@ class Journal:
             )
         with self.db:
             self.db.execute("UPDATE jobs SET forgotten=1 WHERE job_id=?", (job_id,))
+
+    def reconcile(self, job_id: str, decision: str, evidence: str, reason: str,
+                  *, confirm_worker_stopped: bool = False) -> dict:
+        """Atomically record operator reconciliation of an unresolved outcome.
+
+        Releasing a quarantined workspace is a human decision, so the caller
+        must attest that the worker *and its descendants* are no longer
+        executing and supply the evidence for that attestation.  The state
+        becomes ``reconciled``, which is not quarantined, so the reservation is
+        released by the same COMMIT that stores the audit record.  Nothing is
+        replayed and no outcome (success or failure) is asserted.
+        """
+        if type(confirm_worker_stopped) is not bool or not confirm_worker_stopped:
+            raise JournalError(
+                "explicit operator attestation that the worker and its descendants"
+                " have stopped is required"
+            )
+        if not isinstance(decision, str) or decision not in RECONCILIATION_DECISIONS:
+            raise JournalError(
+                "decision must be one of: " + ", ".join(RECONCILIATION_DECISIONS)
+            )
+        evidence = _bounded_text(evidence, "evidence", MAX_EVIDENCE)
+        reason = _bounded_text(reason, "reason", MAX_REASON)
+        timestamp = utc_now()
+        try:
+            with self.db:
+                row = self.db.execute(
+                    "SELECT state FROM jobs WHERE job_id=?", (job_id,)
+                ).fetchone()
+                if row is None:
+                    raise JournalError(f"unknown job: {job_id}")
+                prior_state = row["state"]
+                if prior_state == "reconciled":
+                    raise JournalError(f"job {job_id} is already reconciled")
+                if prior_state not in UNRESOLVED:
+                    raise JournalError(
+                        f"job in state {prior_state!r} cannot be reconciled;"
+                        " only unknown, interrupted or orphaned jobs can be"
+                    )
+                self.db.execute(
+                    "UPDATE jobs SET state='reconciled', updated_at=? WHERE job_id=?",
+                    (timestamp, job_id),
+                )
+                self._event(
+                    job_id, "reconciled", timestamp, f"{decision}: {reason}"
+                )
+                self.db.execute(
+                    "INSERT INTO reconciliations(job_id,prior_state,decision,"
+                    "evidence,reason,reconciled_at) VALUES (?,?,?,?,?,?)",
+                    (job_id, prior_state, decision, evidence, reason, timestamp),
+                )
+        except sqlite3.Error as exc:
+            raise JournalError(f"journal write failed: {exc}") from exc
+        return {
+            "job_id": job_id,
+            "prior_state": prior_state,
+            "decision": decision,
+            "evidence": evidence,
+            "reason": reason,
+            "reconciled_at": timestamp,
+        }
+
+    def reconciliation(self, job_id: str) -> dict | None:
+        row = self.db.execute(
+            "SELECT prior_state,decision,evidence,reason,reconciled_at"
+            " FROM reconciliations WHERE job_id=?", (job_id,),
+        ).fetchone()
+        return dict(row) if row is not None else None
 
     def count_live(self) -> int:
         return self.db.execute(
