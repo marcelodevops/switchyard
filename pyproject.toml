@@ -28,6 +28,7 @@ tools = [
 [project.scripts]
 switchyard = "switchyard.cli:main"
 eiren-tools = "switchyard.eiren_tools:main"
+switchyard-reconcile = "switchyard.reconcile_cli:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/switchyard"]

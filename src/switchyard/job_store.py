@@ -38,6 +38,13 @@ class JobStore:
             try:
                 if os.fstat(db_fd).st_mode & 0o077:
                     raise ValueError("job database must be private (chmod 600)")
+                # Fail closed if a legacy (PR #3) server holds flock on the DB file itself.
+                # Release immediately before sqlite3.connect to avoid macOS SQLite lock conflicts.
+                try:
+                    fcntl.flock(db_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError as exc:
+                    raise ValueError("another dispatch server owns this job database") from exc
+                fcntl.flock(db_fd, fcntl.LOCK_UN)
             finally:
                 os.close(db_fd)
             self.db = sqlite3.connect(path)
@@ -120,8 +127,18 @@ class JobStore:
         with self.db:
             self.db.execute("UPDATE jobs SET forgotten=1 WHERE job_id=?", (job_id,))
 
-    def reconcile(self, job_id: str, decision: str, evidence: str, reason: str) -> dict:
+    def reconcile(
+        self,
+        job_id: str,
+        decision: str,
+        evidence: str,
+        reason: str,
+        *,
+        confirm_worker_stopped: bool = False,
+    ) -> dict:
         """Atomically record operator reconciliation without overwriting worker reports."""
+        if type(confirm_worker_stopped) is not bool or not confirm_worker_stopped:
+            raise ValueError("explicit operator attestation (confirm_worker_stopped=True) is required")
         timestamp = now()
         with self.db:
             row = self.db.execute("SELECT state FROM jobs WHERE job_id=?", (job_id,)).fetchone()

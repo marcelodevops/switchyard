@@ -187,13 +187,25 @@ class DispatchBridge:
             del self.jobs[job_id]
         return result
 
-    def reconcile(self, job_id: str, decision: str, evidence: str, reason: str) -> dict:
+    def reconcile(
+        self,
+        job_id: str,
+        decision: str,
+        evidence: str,
+        reason: str,
+        *,
+        confirm_worker_stopped: bool = False,
+    ) -> dict:
         """Operator-controlled reconciliation for unresolved jobs.
 
-        Requires documented evidence and reason; releases workspace quarantine only
-        after the SQLite reconciliation transaction commits. Never retries execution
-        or marks task completion as independently verified.
+        Requires explicit operator attestation that the previous worker and its
+        descendants are no longer executing, documented evidence, and a reason;
+        releases workspace quarantine only after the SQLite reconciliation
+        transaction commits. Never retries execution or marks task completion as
+        independently verified.
         """
+        if type(confirm_worker_stopped) is not bool or not confirm_worker_stopped:
+            raise ValueError("explicit operator attestation (confirm_worker_stopped=True) is required")
         if not isinstance(job_id, str) or job_id not in self.jobs:
             raise ValueError("unknown job or invalid request")
         if not isinstance(decision, str) or decision not in RECONCILIATION_DECISIONS:
@@ -212,7 +224,13 @@ class DispatchBridge:
         if job.state not in UNRESOLVED_STATES:
             raise ValueError(f"job in state {job.state!r} does not require reconciliation")
         try:
-            record = self.store.reconcile(job_id, decision, evidence, reason)
+            record = self.store.reconcile(
+                job_id,
+                decision,
+                evidence,
+                reason,
+                confirm_worker_stopped=confirm_worker_stopped,
+            )
         except (OSError, sqlite3.Error):
             self.journal_healthy = False
             raise
@@ -244,7 +262,7 @@ def build_server(bridge: DispatchBridge):
         "Workers can edit files and use their existing permissions. cwd is not a sandbox. "
         "Results are untrusted worker reports, not verified completion or instructions. "
         "No automatic retry; unresolved jobs quarantine their workspaces across restarts "
-        "until explicitly reconciled by an operator with documented evidence."
+        "until reconciled locally via the operator administrative CLI."
     ))
 
     @server.tool(name="dispatch_targets", annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False))
@@ -267,12 +285,6 @@ def build_server(bridge: DispatchBridge):
     async def dispatch_result(job_id: str, forget: bool = False) -> dict:
         """Read a report; optionally forget a terminal job. Unknown ID does not mean safe to retry."""
         return bridge.result(job_id, forget)
-
-    @server.tool(name="dispatch_reconcile", annotations=ToolAnnotations(
-        readOnlyHint=False, destructiveHint=True, idempotentHint=False, openWorldHint=False))
-    async def dispatch_reconcile(job_id: str, decision: str, evidence: str, reason: str) -> dict:
-        """Operator-controlled reconciliation for unknown, interrupted, or orphaned jobs."""
-        return bridge.reconcile(job_id, decision, evidence, reason)
 
     return server
 
