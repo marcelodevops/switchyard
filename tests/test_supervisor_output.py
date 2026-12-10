@@ -350,20 +350,21 @@ def test_live_utf8_split_across_incremental_appends_and_finalized_eof(tmp_path):
 
     # Append prefix + first byte of 🚀 while job is still live.
     store.append("job-live", b"ok " + emoji[:1])
-    c1 = store.read("job-live", offset=0, limit=64, finalized=False)
+    c1 = store.read("job-live", offset=0, limit=64)
     assert c1.text == "ok "
     assert c1.next_offset == 3
     assert c1.has_more is True
+    assert c1.finalized is False
 
     # Reading at the held-back offset while still live returns empty without corrupting.
-    c_wait = store.read("job-live", offset=3, limit=64, finalized=False)
+    c_wait = store.read("job-live", offset=3, limit=64)
     assert c_wait.text == ""
     assert c_wait.next_offset == 3
     assert c_wait.has_more is True
 
     # Append remaining 3 bytes of 🚀 + suffix; next read decodes cleanly.
     store.append("job-live", emoji[1:] + b" done")
-    c2 = store.read("job-live", offset=3, limit=64, finalized=False)
+    c2 = store.read("job-live", offset=3, limit=64)
     assert c2.text == "🚀 done"
     assert c2.next_offset == 12
     assert c2.has_more is False
@@ -371,15 +372,17 @@ def test_live_utf8_split_across_incremental_appends_and_finalized_eof(tmp_path):
 
     # Finalized output at true EOF flushes genuinely incomplete trailing bytes.
     store.append("job-broken", b"end:" + emoji[:2])
-    live_end = store.read("job-broken", offset=0, limit=64, finalized=False)
+    live_end = store.read("job-broken", offset=0, limit=64)
     assert live_end.text == "end:"
     assert live_end.next_offset == 4
+    assert live_end.finalized is False
 
     store.finalize("job-broken")
     final_end = store.read("job-broken", offset=4, limit=64)
     assert final_end.text == "\ufffd"
     assert final_end.next_offset == 6
     assert final_end.has_more is False
+    assert final_end.finalized is True
 
 
 def test_exact_max_job_bytes_is_not_truncated_until_data_discarded(tmp_path):
@@ -437,3 +440,99 @@ def test_crash_between_truncation_meta_and_log_write_preserves_truncation(tmp_pa
     assert chunk.text == "head:"
     assert chunk.truncated is True
     assert chunk.dropped_bytes > 0
+
+
+def test_append_rejected_after_explicit_finalization(tmp_path):
+    logs = tmp_path / "logs"
+    store = OutputStore(logs, max_job_bytes=4096)
+    store.append("job-fin", "initial\n")
+    store.finalize("job-fin")
+
+    with pytest.raises(OutputValidationError, match="finalized"):
+        store.append("job-fin", "late write\n")
+
+    reopened = OutputStore(logs, max_job_bytes=4096)
+    with pytest.raises(OutputValidationError, match="finalized"):
+        reopened.append("job-fin", "late after restart\n")
+    chunk = reopened.read("job-fin")
+    assert chunk.text == "initial\n"
+    assert chunk.finalized is True
+
+
+@pytest.mark.parametrize("state", ["unknown", "interrupted", "orphaned"])
+def test_unresolved_job_states_do_not_infer_finalized_output(tmp_path, state):
+    root = tmp_path / "repo"
+    root.mkdir()
+    (root / ".git").mkdir()
+    state_dir = _make_state_dir()
+    emoji = "🚀".encode("utf-8")
+    try:
+        cfg = _write_config(state_dir, root, max_output_bytes=4096, default_read_bytes=64, max_read_bytes=256)
+        job_id = f"job-{state}"
+        store = JobStore(state_dir / "dispatch.sqlite3")
+        try:
+            store.create(job_id, "agy", "w1", root, "prompt")
+            store.transition(job_id, state, "", False, f"became {state}")
+        finally:
+            store.close()
+
+        out = OutputStore(state_dir / "logs", max_job_bytes=4096)
+        out.append(job_id, b"ok " + emoji[:1])
+
+        proc, client = _start_supervisor_proc(cfg, state_dir)
+        try:
+            res1 = client.result(job_id, offset=0, limit=64)
+            assert res1["state"] == state
+            assert res1["finalized"] is False
+            assert res1["output"] == "ok "
+            assert res1["next_offset"] == 3
+
+            # Descendant/worker finishes writing the UTF-8 character.
+            out.append(job_id, emoji[1:])
+            res2 = client.result(job_id, offset=3, limit=64)
+            assert res2["output"] == "🚀"
+            assert res2["next_offset"] == 7
+            assert res2["finalized"] is False
+        finally:
+            _stop_proc(proc, client)
+    finally:
+        shutil.rmtree(state_dir, ignore_errors=True)
+
+
+def test_failed_output_retrieval_does_not_forget_job(tmp_path):
+    root = tmp_path / "repo"
+    root.mkdir()
+    (root / ".git").mkdir()
+    state_dir = _make_state_dir()
+    try:
+        cfg = _write_config(state_dir, root, max_output_bytes=4096, default_read_bytes=64, max_read_bytes=256)
+        store = JobStore(state_dir / "dispatch.sqlite3")
+        try:
+            store.create("job-keep", "agy", "w1", root, "prompt")
+            store.transition("job-keep", "succeeded", "", False, "done")
+        finally:
+            store.close()
+
+        OutputStore(state_dir / "logs", max_job_bytes=4096).append("job-keep", "🚀")
+
+        proc, client = _start_supervisor_proc(cfg, state_dir)
+        try:
+            with pytest.raises(ProtocolError) as exc_bad_offset:
+                client.result("job-keep", offset=999, forget=True)
+            assert exc_bad_offset.value.code == "bad_request"
+
+            with pytest.raises(ProtocolError) as exc_small_limit:
+                client.result("job-keep", offset=0, limit=1, forget=True)
+            assert exc_small_limit.value.code == "bad_request"
+
+            # Job must NOT have been forgotten by failed reads.
+            assert [j["job_id"] for j in client.list()["jobs"]] == ["job-keep"]
+
+            # Valid retrieval with forget=True succeeds and forgets the job.
+            ok = client.result("job-keep", offset=0, limit=64, forget=True)
+            assert ok["output"] == "🚀"
+            assert client.list()["jobs"] == []
+        finally:
+            _stop_proc(proc, client)
+    finally:
+        shutil.rmtree(state_dir, ignore_errors=True)
