@@ -74,8 +74,19 @@ class SupervisorClient:
     def list(self, *, timeout: float = 5.0) -> dict:
         return self.request("list", timeout=timeout)
 
-    def result(self, job_id: str, *, forget: bool = False, timeout: float = 5.0) -> dict:
-        return self.request("result", {"job_id": job_id, "forget": forget}, timeout=timeout)
+    def result(
+        self,
+        job_id: str,
+        *,
+        offset: int = 0,
+        limit: int | None = None,
+        forget: bool = False,
+        timeout: float = 5.0,
+    ) -> dict:
+        args: dict = {"job_id": job_id, "offset": offset, "forget": forget}
+        if limit is not None:
+            args["limit"] = limit
+        return self.request("result", args, timeout=timeout)
 
     def stop(self, *, timeout: float = 5.0) -> dict:
         return self.request("stop", timeout=timeout)

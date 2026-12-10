@@ -34,9 +34,13 @@ from ..job_store import JobStore, UNRESOLVED_STATES
 from ..json_cli_worker import CodexWorker, OpenCodeWorker
 from ..qoder_worker import QoderWorker
 from ..registry import WorkerRegistry
+from .output_store import (
+    DEFAULT_MAX_JOB_BYTES, DEFAULT_MAX_READ_BYTES, DEFAULT_READ_BYTES,
+    OutputStorageError, OutputStore, OutputValidationError,
+)
 from .protocol import (
     ProtocolError, decode_request, encode_error, encode_ok,
-    require_bool, require_str,
+    require_bool, require_int, require_optional_int, require_str,
 )
 
 CLI_WORKERS = (AgyWorker, CopilotWorker, QoderWorker, CodexWorker, OpenCodeWorker)
@@ -154,6 +158,9 @@ class SupervisorConfig:
     workers_config: Path | None = None
     heartbeat_interval: float = 0.25
     max_jobs: int = 128
+    max_output_bytes: int = DEFAULT_MAX_JOB_BYTES
+    default_read_bytes: int = DEFAULT_READ_BYTES
+    max_read_bytes: int = DEFAULT_MAX_READ_BYTES
 
 
 def load_config(path: Path) -> SupervisorConfig:
@@ -187,6 +194,15 @@ def load_config(path: Path) -> SupervisorConfig:
     max_jobs = sup.get("max_jobs", 128)
     if type(max_jobs) is not int or max_jobs <= 0:
         raise ValueError("max_jobs must be a positive integer")
+    max_output_bytes = sup.get("max_output_bytes", DEFAULT_MAX_JOB_BYTES)
+    if type(max_output_bytes) is not int or max_output_bytes <= 0:
+        raise ValueError("max_output_bytes must be a positive integer")
+    default_read_bytes = sup.get("default_read_bytes", DEFAULT_READ_BYTES)
+    if type(default_read_bytes) is not int or default_read_bytes <= 0:
+        raise ValueError("default_read_bytes must be a positive integer")
+    max_read_bytes = sup.get("max_read_bytes", DEFAULT_MAX_READ_BYTES)
+    if type(max_read_bytes) is not int or max_read_bytes < default_read_bytes:
+        raise ValueError("max_read_bytes must be >= default_read_bytes")
     raw_workspaces = data.get("workspaces", {})
     if not isinstance(raw_workspaces, dict) or not raw_workspaces:
         raise ValueError("at least one workspace must be configured")
@@ -209,6 +225,9 @@ def load_config(path: Path) -> SupervisorConfig:
         workers_config=workers_path,
         heartbeat_interval=float(heartbeat_interval),
         max_jobs=max_jobs,
+        max_output_bytes=max_output_bytes,
+        default_read_bytes=default_read_bytes,
+        max_read_bytes=max_read_bytes,
     )
 
 
@@ -249,10 +268,17 @@ class Supervisor:
             # Reuses JobStore directly: enforces single-owner flock on <state_db>.lock
             # + legacy DB lock probe, and transitions leftover queued/running -> unknown.
             self.store = JobStore(config.state_db)
+            self.output_store = OutputStore(
+                self.config.state_dir / "logs",
+                max_job_bytes=config.max_output_bytes,
+                default_read_bytes=config.default_read_bytes,
+                max_read_bytes=config.max_read_bytes,
+            )
             self.heartbeat = Heartbeat(config.state_dir)
             self.token = secrets.token_hex(32)
             self.reservations: dict[Path, set[str]] = {}
             self.journal_healthy = True
+            self.output_healthy = True
             self.started_monotonic = time.monotonic()
             self.stop_event = asyncio.Event()
             self._heartbeat_task: asyncio.Task | None = None
@@ -309,6 +335,7 @@ class Supervisor:
             "state_db": str(self.config.state_db),
             "uptime_seconds": round(time.monotonic() - self.started_monotonic, 3),
             "journal_healthy": self.journal_healthy,
+            "output_healthy": self.output_healthy,
         })
 
     async def _beat(self) -> None:
@@ -417,6 +444,8 @@ class Supervisor:
             "heartbeat_interval": self.config.heartbeat_interval,
             "uptime_seconds": round(time.monotonic() - self.started_monotonic, 3),
             "journal_healthy": self.journal_healthy,
+            "output_healthy": self.output_healthy,
+            "max_output_bytes": self.config.max_output_bytes,
             "quarantined_workspaces": sorted(str(p) for p in self.reservations),
             "platform": sys.platform,
         }
@@ -441,9 +470,34 @@ class Supervisor:
             "supervisor_generation": self.generation,
         }
 
+    def record_output(self, job_id: str, data: bytes | str):
+        """Append output for ``job_id``, degrading conservatively on storage failure."""
+        try:
+            return self.output_store.append(job_id, data)
+        except OutputStorageError:
+            self.output_healthy = False
+            row = self.store.db.execute(
+                "SELECT root, state FROM jobs WHERE job_id=?", (job_id,)
+            ).fetchone()
+            if row is not None:
+                self._reserve(Path(row["root"]), job_id)
+                if row["state"] not in UNRESOLVED_STATES:
+                    try:
+                        self.store.transition(
+                            job_id, "unknown", "", False,
+                            "output storage failed; worker outcome unconfirmed",
+                        )
+                    except (OSError, sqlite3.Error):
+                        self.journal_healthy = False
+            raise
+
     def _result(self, args: dict) -> dict:
         job_id = require_str(args, "job_id")
         forget = require_bool(args, "forget", default=False)
+        offset = require_int(args, "offset", default=0, min_value=0)
+        limit = require_optional_int(
+            args, "limit", min_value=1, max_value=self.config.max_read_bytes
+        )
         row = self.store.db.execute("SELECT * FROM jobs WHERE job_id=?", (job_id,)).fetchone()
         if row is None or row["forgotten"]:
             raise ProtocolError("unknown_job", "unknown job or invalid request")
@@ -456,19 +510,56 @@ class Supervisor:
                 self.journal_healthy = False
                 raise ProtocolError("journal_unavailable", f"journal write failed: {exc}") from exc
             self._release(Path(row["root"]), job_id)
+        try:
+            has_file = self.output_store.exists(job_id)
+        except OutputValidationError as exc:
+            raise ProtocolError("bad_request", str(exc)) from exc
+        except OutputStorageError as exc:
+            self.output_healthy = False
+            raise ProtocolError("storage_unavailable", str(exc)) from exc
+
+        if has_file or offset > 0 or limit is not None:
+            try:
+                chunk = self.output_store.read(job_id, offset=offset, limit=limit)
+            except OutputValidationError as exc:
+                raise ProtocolError("bad_request", str(exc)) from exc
+            except OutputStorageError as exc:
+                self.output_healthy = False
+                raise ProtocolError("storage_unavailable", str(exc)) from exc
+            output_text = chunk.text
+            next_offset = chunk.next_offset
+            total_bytes = chunk.total_bytes
+            has_more = chunk.has_more
+            truncated = bool(row["truncated"]) or chunk.truncated
+            dropped_bytes = chunk.dropped_bytes
+        else:
+            output_text = row["output"]
+            total_bytes = len(output_text.encode("utf-8"))
+            next_offset = total_bytes
+            has_more = False
+            truncated = bool(row["truncated"])
+            dropped_bytes = 0
+
         return {
             "job_id": row["job_id"],
             "worker": row["worker"],
             "workspace": row["workspace"],
             "state": row["state"],
-            "output": row["output"],
-            "truncated": bool(row["truncated"]),
+            "output": output_text,
+            "output_chunk": output_text,
+            "offset": offset,
+            "next_offset": next_offset,
+            "total_bytes": total_bytes,
+            "has_more": has_more,
+            "truncated": truncated,
+            "dropped_bytes": dropped_bytes,
             "quarantined": row["job_id"] in self._holders(Path(row["root"])),
             "reconciliation": self.store.reconciliation(job_id),
             "history": self.store.history(job_id),
             "verified": False,
             "state_persisted": True,
             "journal_healthy": self.journal_healthy,
+            "output_healthy": self.output_healthy,
             "supervisor_generation": self.generation,
         }
 
