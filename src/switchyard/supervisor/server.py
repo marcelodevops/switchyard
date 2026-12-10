@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 from dataclasses import dataclass
+import fcntl
 import hmac
 import json
 import os
@@ -18,6 +19,7 @@ import secrets
 import signal
 import socket
 import sqlite3
+import stat
 import struct
 import subprocess
 import sys
@@ -70,8 +72,39 @@ def _supervisor_start_token(pid: int) -> str | None:
 
 
 def _check_private_dir(path: Path) -> None:
+    if os.path.islink(path):
+        raise ValueError(f"supervisor state directory must not be a symlink: {path}")
     if path.stat().st_mode & 0o077:
         raise ValueError(f"supervisor state directory must be private (chmod 700): {path}")
+
+
+def _validate_socket_path(state_dir: Path, socket_path: Path) -> Path:
+    if not socket_path.is_absolute():
+        raise ValueError("socket must be absolute")
+    if os.path.islink(socket_path):
+        raise ValueError("socket path must not be a symlink")
+    if socket_path.name in ("", ".", ".."):
+        raise ValueError("invalid socket filename")
+    resolved_dir = state_dir.resolve(strict=False)
+    if socket_path.parent.resolve(strict=False) != resolved_dir:
+        raise ValueError("socket must be placed directly inside state_dir")
+    canonical = resolved_dir / socket_path.name
+    if len(str(canonical).encode("utf-8")) > SOCKET_PATH_LIMIT:
+        raise ValueError(f"socket path exceeds {SOCKET_PATH_LIMIT} bytes")
+    return canonical
+
+
+def _prepare_socket(socket_path: Path, *, unlink_stale: bool) -> None:
+    try:
+        st = os.lstat(socket_path)
+    except FileNotFoundError:
+        return
+    if stat.S_ISLNK(st.st_mode):
+        raise ValueError("socket path must not be a symlink")
+    if not stat.S_ISSOCK(st.st_mode):
+        raise ValueError("socket path exists and is not a socket")
+    if unlink_stale:
+        socket_path.unlink()
 
 
 def peer_uid(sock: socket.socket) -> int | None:
@@ -138,11 +171,10 @@ def load_config(path: Path) -> SupervisorConfig:
     state_db = Path(sup.get("state_db", state_dir / "dispatch.sqlite3"))
     if not state_db.is_absolute():
         raise ValueError("state_db must be absolute")
-    socket_path = Path(sup.get("socket", state_dir / "supervisor.sock"))
-    if not socket_path.is_absolute():
-        raise ValueError("socket must be absolute")
-    if len(str(socket_path).encode("utf-8")) > SOCKET_PATH_LIMIT:
-        raise ValueError(f"socket path exceeds {SOCKET_PATH_LIMIT} bytes")
+    socket_path = _validate_socket_path(
+        state_dir,
+        Path(sup.get("socket", state_dir / "supervisor.sock")),
+    )
     workers_cfg = sup.get("workers_config")
     workers_path: Path | None = None
     if workers_cfg is not None:
@@ -187,29 +219,65 @@ class Supervisor:
         self.config = config
         self.generation = uuid.uuid4().hex
         self.start_token = _supervisor_start_token(os.getpid())
+        self._closed = False
+        self._state_lock = None
+        self.store = None
+        if os.path.islink(self.config.state_dir):
+            raise ValueError(f"supervisor state directory must not be a symlink: {self.config.state_dir}")
         self.config.state_dir.mkdir(parents=True, mode=0o700, exist_ok=True)
         _check_private_dir(self.config.state_dir)
-        self.registry = (
-            build_registry_from_config(config.workers_config)
-            if config.workers_config is not None else WorkerRegistry()
+        _validate_socket_path(self.config.state_dir, self.config.socket_path)
+
+        lock_path = self.config.state_dir / "supervisor.lock"
+        if os.path.islink(lock_path):
+            raise ValueError("supervisor state lock must not be a symlink")
+        self._state_lock = os.fdopen(
+            os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600), "r+b"
         )
-        # Reuses JobStore directly: enforces single-owner flock on <state_db>.lock
-        # + legacy DB lock probe, and transitions leftover queued/running -> unknown.
-        self.store = JobStore(config.state_db)
-        self.heartbeat = Heartbeat(config.state_dir)
-        self.token = secrets.token_hex(32)
-        self.reservations: dict[Path, set[str]] = {}
-        self.journal_healthy = True
-        self.started_monotonic = time.monotonic()
-        self.stop_event = asyncio.Event()
-        self._heartbeat_task: asyncio.Task | None = None
-        self._server: asyncio.AbstractServer | None = None
-        for row in self.store.visible():
-            if row["state"] in ("queued", "running", *UNRESOLVED_STATES):
-                self._reserve(Path(row["root"]), row["job_id"])
+        try:
+            if os.fstat(self._state_lock.fileno()).st_mode & 0o077:
+                raise ValueError("supervisor state lock must be private (chmod 600)")
+            try:
+                fcntl.flock(self._state_lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as exc:
+                raise ValueError("another supervisor owns this state directory") from exc
+            _prepare_socket(self.config.socket_path, unlink_stale=False)
+            self.registry = (
+                build_registry_from_config(config.workers_config)
+                if config.workers_config is not None else WorkerRegistry()
+            )
+            # Reuses JobStore directly: enforces single-owner flock on <state_db>.lock
+            # + legacy DB lock probe, and transitions leftover queued/running -> unknown.
+            self.store = JobStore(config.state_db)
+            self.heartbeat = Heartbeat(config.state_dir)
+            self.token = secrets.token_hex(32)
+            self.reservations: dict[Path, set[str]] = {}
+            self.journal_healthy = True
+            self.started_monotonic = time.monotonic()
+            self.stop_event = asyncio.Event()
+            self._heartbeat_task: asyncio.Task | None = None
+            self._server: asyncio.AbstractServer | None = None
+            for row in self.store.visible():
+                if row["state"] in ("queued", "running", *UNRESOLVED_STATES):
+                    self._reserve(Path(row["root"]), row["job_id"])
+        except BaseException:
+            self.close()
+            raise
 
     def close(self) -> None:
-        self.store.close()
+        if self._closed:
+            return
+        self._closed = True
+        if self.store is not None:
+            try:
+                self.store.close()
+            except Exception:
+                pass
+        if self._state_lock is not None:
+            try:
+                self._state_lock.close()
+            except Exception:
+                pass
 
     def _reserve(self, root: Path, job_id: str) -> None:
         self.reservations.setdefault(root, set()).add(job_id)
@@ -249,30 +317,30 @@ class Supervisor:
             await asyncio.sleep(self.config.heartbeat_interval)
 
     async def serve(self) -> None:
-        self._write_token()
         socket_path = self.config.socket_path
-        if socket_path.exists() or socket_path.is_socket():
-            socket_path.unlink(missing_ok=True)
-        self._server = await asyncio.start_unix_server(
-            self._handle, path=str(socket_path), backlog=64
-        )
-        os.chmod(socket_path, 0o600)
-        self._write_heartbeat("running")
-        loop = asyncio.get_running_loop()
-        for sig in (signal.SIGTERM, signal.SIGINT):
-            try:
-                loop.add_signal_handler(sig, self.stop_event.set)
-            except NotImplementedError:  # pragma: no cover
-                pass
-        self._heartbeat_task = asyncio.create_task(self._beat())
-        print(f"supervisor {self.generation} listening on {socket_path}", flush=True)
         try:
+            self._write_token()
+            _prepare_socket(socket_path, unlink_stale=True)
+            self._server = await asyncio.start_unix_server(
+                self._handle, path=str(socket_path), backlog=64
+            )
+            os.chmod(socket_path, 0o600)
+            self._write_heartbeat("running")
+            loop = asyncio.get_running_loop()
+            for sig in (signal.SIGTERM, signal.SIGINT):
+                try:
+                    loop.add_signal_handler(sig, self.stop_event.set)
+                except NotImplementedError:  # pragma: no cover
+                    pass
+            self._heartbeat_task = asyncio.create_task(self._beat())
+            print(f"supervisor {self.generation} listening on {socket_path}", flush=True)
             await self.stop_event.wait()
         finally:
             await self._shutdown()
 
     async def _shutdown(self) -> None:
-        if self._server is not None:
+        bound = self._server is not None
+        if bound:
             self._server.close()
             await self._server.wait_closed()
         if self._heartbeat_task is not None:
@@ -281,9 +349,10 @@ class Supervisor:
                 await self._heartbeat_task
             except (asyncio.CancelledError, Exception):
                 pass
-        self.config.socket_path.unlink(missing_ok=True)
-        self._write_heartbeat("stopped")
-        self.store.close()
+        if bound:
+            self.config.socket_path.unlink(missing_ok=True)
+            self._write_heartbeat("stopped")
+        self.close()
 
     async def _handle(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         try:
@@ -415,6 +484,8 @@ def cmd_run(config_path: Path) -> int:
         asyncio.run(supervisor.serve())
     except KeyboardInterrupt:
         pass
+    finally:
+        supervisor.close()
     return 0
 
 
