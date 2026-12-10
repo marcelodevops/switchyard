@@ -9,12 +9,14 @@ Every test uses the local stub worker; nothing here calls a model or a network.
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 from pathlib import Path
 import signal
 import subprocess
 import sys
+import threading
 import time
 
 import pytest
@@ -23,6 +25,7 @@ from conftest import ROOT, stub_argv
 from experiments.supervisor import identity, receipt
 from experiments.supervisor.journal import Journal
 from experiments.supervisor.protocol import ProtocolError
+from experiments.supervisor.supervisor import Supervisor
 
 TERMINAL = {"succeeded", "failed", "unknown", "interrupted", "orphaned"}
 
@@ -96,6 +99,62 @@ def kill_group(pgid: int) -> None:
         pass
 
 
+class PausedPublish:
+    """Run one publication in a thread and stop it between rename and fsync.
+
+    The pause is a barrier, not a sleep: the test thread learns that the writer
+    reached the directory fsync before it reads anything, so what it observes is
+    exactly the window this protocol has to close.
+    """
+
+    def __init__(self, monkeypatch, path: Path, *, job_id: str, fail: bool = False,
+                 stage: int = 1):
+        self.path = Path(path)
+        self.job_id = job_id
+        self.directory = self.path.parent
+        self.fail = fail
+        #: Which directory fsync of the publication to pause in front of: 1 is
+        #: the receipt's own rename, 2 is the confirmation's.
+        self.stage = stage
+        self.calls = 0
+        self.entered = threading.Event()
+        self.release = threading.Event()
+        self.outcome: dict = {}
+        self._real = receipt._fsync_dir
+        monkeypatch.setattr(receipt, "_fsync_dir", self._paused)
+
+    def _paused(self, directory):
+        if Path(directory) == self.directory:
+            self.calls += 1
+            if self.calls == self.stage and not self.entered.is_set():
+                self.entered.set()
+                assert self.release.wait(30), "the test never released the writer"
+                if self.fail:
+                    raise receipt.ReceiptError("injected directory fsync failure")
+        return self._real(directory)
+
+    def __enter__(self):
+        self.thread = threading.Thread(target=self._publish, daemon=True)
+        self.thread.start()
+        assert self.entered.wait(30), "the writer never reached the directory fsync"
+        return self
+
+    def _publish(self):
+        try:
+            self.outcome["record"] = receipt.write(
+                self.path, job_id=self.job_id, pid=os.getpid(),
+                start_token=identity.start_token(os.getpid()), tag="t" * 32,
+                generation="gen",
+            )
+        except BaseException as exc:  # noqa: BLE001 - reported to the test thread
+            self.outcome["error"] = exc
+
+    def __exit__(self, *exc_info):
+        self.release.set()
+        self.thread.join(30)
+        return False
+
+
 # -- receipt creation is atomic, durable and *before* the worker task --------
 def test_launch_receipt_describes_the_worker_before_it_produces_output(
     harness_factory, worktrees, tmp_path
@@ -126,7 +185,12 @@ def test_launch_receipt_describes_the_worker_before_it_produces_output(
     assert verdict.receipt.tag == identity.environment_tag(worker_pid)
 
     payload = harness.client.result(job_id)
-    assert payload["launch_receipt"] == {"state": "ok", "durable": True}
+    assert payload["launch_receipt"]["state"] == "ok"
+    assert payload["launch_receipt"]["durable"] is True
+    assert payload["launch_receipt"]["proves_identity"] is True
+    # The receipt is written before execve: it never proves the worker command
+    # executed, and the supervisor does not claim that it does.
+    assert payload["launch_receipt"]["worker_executed"] is None
     assert payload["worker_identity"]["pid"] == worker_pid
     # The launch expectations were persisted with the queued row, and the
     # generation that ordered the launch is this one.
@@ -236,6 +300,168 @@ def test_partial_writes_are_completed_before_a_receipt_is_accepted(
     assert not list(path.parent.glob(".*tmp")), "a temporary file was left behind"
 
 
+def test_receipt_is_not_accepted_between_rename_and_directory_fsync(
+    tmp_path, monkeypatch
+):
+    """Regression: a receipt that is merely visible was reported as durable.
+
+    ``os.replace`` publishes the name before the directory entry behind it is on
+    disk, so a concurrent reader used to return ``ok`` for evidence the writer
+    could still revoke.  The writer is paused in exactly that window here.
+    """
+    path = tmp_path / "receipts" / "visible-early.json"
+    path.parent.mkdir(mode=0o700)
+    token = identity.start_token(os.getpid())
+    publisher = PausedPublish(monkeypatch, path, job_id="visible-early")
+    with publisher:
+        # The rename already happened: every reader can see the file...
+        assert path.exists()
+        assert not receipt.commit_path(path).exists(), (
+            "the confirmation must follow the directory fsync, not the rename"
+        )
+        # ...but only the writer's confirmation turns it into evidence.
+        verdict = receipt.validate(
+            path, job_id="visible-early", tag="t" * 32, generation="gen", live=True
+        )
+        assert verdict.state == receipt.UNCONFIRMED, verdict.state
+        assert verdict.confirmed is False
+        assert not verdict.ok
+        assert not receipt.matches(
+            verdict, pid=os.getpid(), start_token=token, tag="t" * 32
+        )
+        assert "publish" in verdict.detail
+    assert "error" not in publisher.outcome, publisher.outcome.get("error")
+    accepted = receipt.validate(
+        path, job_id="visible-early", tag="t" * 32, generation="gen", live=True
+    )
+    assert accepted.ok, accepted.detail
+    assert accepted.confirmed is True
+    assert receipt.matches(accepted, pid=os.getpid(), start_token=token, tag="t" * 32)
+
+
+def test_receipt_revoked_by_a_failed_fsync_is_never_accepted(tmp_path, monkeypatch):
+    """A writer that cannot confirm the rename removes it; no reader may have it.
+
+    This is the other half of the same window: here the fsync the writer was
+    paused in front of fails, which is what used to leave a receipt that a
+    reader had already accepted.
+    """
+    path = tmp_path / "receipts" / "revoked.json"
+    path.parent.mkdir(mode=0o700)
+    publisher = PausedPublish(monkeypatch, path, job_id="revoked", fail=True)
+    with publisher:
+        assert path.exists()
+        verdict = receipt.validate(path, job_id="revoked", tag="t" * 32)
+        assert verdict.state == receipt.UNCONFIRMED, verdict.state
+    assert isinstance(publisher.outcome.get("error"), receipt.ReceiptError)
+    assert not path.exists(), "a receipt that could not be confirmed must be removed"
+    assert not receipt.commit_path(path).exists()
+    assert receipt.validate(path, job_id="revoked", tag="t" * 32).state == receipt.MISSING
+
+
+def test_confirmed_receipt_is_not_accepted_while_its_writer_can_still_revoke_it(
+    tmp_path, monkeypatch
+):
+    """The publication lock covers the window the confirmation cannot.
+
+    Here the confirmation file already exists and describes these exact bytes,
+    so the receipt is durable evidence - but its writer is still inside the
+    publication critical section, where a failed directory fsync would remove
+    both files again.  Only the lock keeps a reader from accepting that state,
+    which is why visibility plus confirmation is not enough on its own.
+    """
+    path = tmp_path / "receipts" / "locked.json"
+    path.parent.mkdir(mode=0o700)
+    publisher = PausedPublish(monkeypatch, path, job_id="locked", stage=2)
+    with publisher:
+        assert receipt.commit_path(path).exists(), "the confirmation is already visible"
+        verdict = receipt.validate(path, job_id="locked", tag="t" * 32, generation="gen")
+        assert verdict.state == receipt.UNCONFIRMED, verdict.state
+        assert "publish" in verdict.detail
+    assert receipt.validate(path, job_id="locked", tag="t" * 32).ok
+
+
+def test_a_revoked_confirmation_is_never_accepted(tmp_path, monkeypatch):
+    """The confirmation's own fsync can fail too; then both files must go."""
+    path = tmp_path / "receipts" / "revoked-late.json"
+    path.parent.mkdir(mode=0o700)
+    publisher = PausedPublish(monkeypatch, path, job_id="revoked-late", stage=2, fail=True)
+    with publisher:
+        assert receipt.commit_path(path).exists()
+        verdict = receipt.validate(path, job_id="revoked-late", tag="t" * 32)
+        assert verdict.state == receipt.UNCONFIRMED, verdict.state
+    assert isinstance(publisher.outcome.get("error"), receipt.ReceiptError)
+    assert not path.exists(), "the receipt must go when its confirmation fails"
+    assert not receipt.commit_path(path).exists()
+    assert receipt.validate(path, job_id="revoked-late", tag="t" * 32).state == receipt.MISSING
+
+
+def test_receipt_without_a_durability_confirmation_is_unconfirmed(tmp_path):
+    """What a writer that died after the rename leaves behind: evidence, not proof.
+
+    The publication lock cannot answer for a dead holder - the kernel drops it -
+    so the confirmation record is what separates "published and durable" from
+    "visible and unconfirmed".
+    """
+    path = tmp_path / "receipts" / "crashed-writer.json"
+    path.parent.mkdir(mode=0o700)
+    record = receipt.Receipt(
+        job_id="crashed-writer", pid=os.getpid(),
+        start_token=identity.start_token(os.getpid()), tag="t" * 32,
+        generation="gen", written_at=1.0,
+    )
+    path.write_text(record.to_json() + "\n")
+    verdict = receipt.validate(
+        path, job_id="crashed-writer", tag="t" * 32, generation="gen"
+    )
+    assert verdict.state == receipt.UNCONFIRMED
+    assert verdict.receipt == record, "the payload stays useful evidence for an operator"
+    assert verdict.confirmed is False
+    assert not verdict.ok
+    assert not receipt.matches(verdict, pid=record.pid, start_token=record.start_token,
+                               tag=record.tag)
+    # A confirmation that describes different bytes confirms nothing at all.
+    receipt.commit_path(path).write_text("0" * 64 + "\n")
+    assert receipt.validate(path, job_id="crashed-writer").state == receipt.UNCONFIRMED
+
+
+def test_submission_waits_for_the_confirmation_instead_of_accepting_visibility(
+    tmp_path, monkeypatch
+):
+    """Submission must poll through the publication window, not stop at the name."""
+    path = tmp_path / "receipts" / "awaited.json"
+    path.parent.mkdir(mode=0o700)
+    polls = threading.Event()
+    seen = receipt.validate
+
+    def counting(*args, **kwargs):
+        verdict = seen(*args, **kwargs)
+        polls.set()
+        return verdict
+
+    monkeypatch.setattr(receipt, "validate", counting)
+    supervisor = object.__new__(Supervisor)  # _await_receipt uses no instance state
+    result: dict = {}
+
+    def await_it():
+        result["verdict"] = asyncio.run(supervisor._await_receipt(
+            path, job_id="awaited", tag="t" * 32, generation="gen"
+        ))
+
+    publisher = PausedPublish(monkeypatch, path, job_id="awaited")
+    with publisher:
+        reader = threading.Thread(target=await_it, daemon=True)
+        reader.start()
+        assert polls.wait(30), "the supervisor never polled for a receipt"
+        time.sleep(0.05)  # several poll intervals, all inside the same window
+        assert "verdict" not in result, (
+            "a visible receipt was accepted before its writer confirmed it"
+        )
+    reader.join(30)
+    assert result["verdict"].ok, result["verdict"].detail
+    assert "error" not in publisher.outcome
+
+
 def test_receipt_validation_classifies_every_rejection(tmp_path):
     good = tmp_path / "good.json"
     record = receipt.write(
@@ -316,7 +542,8 @@ def test_crash_after_spawn_before_identity_commit_is_adopted_from_the_receipt(
         assert "launch receipt verified" in adopted["history"][-1]["reason"]
         assert adopted["worker_identity"]["pid"] == child.pid
         assert adopted["worker_alive"] is True
-        assert adopted["launch_receipt"] == {"state": "ok", "durable": True}
+        assert adopted["launch_receipt"]["state"] == "ok"
+        assert adopted["launch_receipt"]["durable"] is True
 
         final = harness.wait_state(job_id, TERMINAL, timeout=30)
         assert final["state"] == "unknown", "an adopted worker's exit status is unknowable"
@@ -326,7 +553,7 @@ def test_crash_after_spawn_before_identity_commit_is_adopted_from_the_receipt(
         kill_group(child.pid)
 
 
-@pytest.mark.parametrize("case", ["missing", "corrupt", "stale", "mismatched"])
+@pytest.mark.parametrize("case", ["missing", "corrupt", "unconfirmed", "stale", "mismatched"])
 def test_rejected_receipt_keeps_a_queued_launch_unresolved(
     harness_factory, worktrees, tmp_path, case
 ):
@@ -350,6 +577,14 @@ def test_rejected_receipt_keeps_a_queued_launch_unresolved(
         if case == "corrupt":
             path.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
             path.write_text('{"version": 1, "job_id": "queued-corrupt", "pid"')
+        elif case == "unconfirmed":
+            # A writer that died between the rename and the directory fsync
+            # leaves a matching, parseable receipt with no confirmation.
+            path.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+            path.write_text(json.dumps(receipt.Receipt(
+                job_id=job_id, pid=victim.pid, start_token=token, tag="t" * 32,
+                generation="seeded-generation", written_at=time.time(),
+            ).to_dict()) + "\n")
         elif case == "stale":
             receipt.write(
                 path, job_id=job_id, pid=victim.pid,
@@ -367,8 +602,10 @@ def test_rejected_receipt_keeps_a_queued_launch_unresolved(
         payload = harness.client.result(job_id)
         assert payload["state"] == "unknown"
         assert payload["launch_receipt"]["state"] == case
+        assert payload["launch_receipt"]["proves_identity"] is False
         # A receipt that parsed is kept in the journal as evidence for the
-        # operator, even though it was refused as proof of a launch.
+        # operator, even though it was refused as proof of a launch - and an
+        # unconfirmed one is never reported as durable.
         assert payload["launch_receipt"]["durable"] is (case in {"stale", "mismatched"})
         assert payload["quarantined"] is True
         assert payload["worker_alive"] is False

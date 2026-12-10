@@ -281,8 +281,9 @@ class Supervisor:
           referenced process is genuinely alive.
         * ``queued`` at startup: the crash may have happened between journal
           create and launch, or after launch but before the identity commit.
-          Only a receipt that agrees with those expectations and still matches
-          the live process separates them; otherwise the job becomes ``unknown``.
+          Only a receipt that agrees with those expectations, whose writer
+          confirmed it is on disk, and still matches the live process separates
+          them; otherwise the job becomes ``unknown``.
         * ``running`` with a verified identity and a corroborating receipt: the
           same worker is still alive -> adopt (keep monitoring, keep the
           workspace quarantined).
@@ -356,9 +357,10 @@ class Supervisor:
         The receipt is written by the child before the worker task runs, so it
         is the only durable evidence that separates "the worker is running but
         the supervisor died before committing its identity" (adopt it) from
-        "the launch was never recorded" (unresolved).  It only counts when it
-        agrees with the launch tag and launch generation this job was created
-        with, so a receipt can never authenticate itself.
+        "the launch was never recorded" (unresolved).  It only counts when the
+        writer confirmed that the file reached the disk, and when it agrees with
+        the launch tag and launch generation this job was created with, so a
+        receipt can never authenticate itself.
         """
         job_id = row["job_id"]
         root = Path(row["root"])
@@ -706,19 +708,23 @@ class Supervisor:
 
     async def _await_receipt(self, path: Path, *, job_id: str, tag: str,
                             generation: str):
-        """Wait a bounded time for the child's receipt, then classify it.
+        """Wait a bounded time for the child's *confirmed* receipt.
 
         The receipt is renamed into place atomically, so a partially written
-        file never becomes visible; polling can therefore stop as soon as the
-        file exists, whatever it then classifies as.  It is compared against the
-        tag and launch generation persisted before the spawn.
+        file never becomes visible; visibility alone is not durability, though.
+        A receipt whose writer has not yet confirmed that its directory entry
+        reached the disk is not an answer either - it may still be revoked - so
+        both ``missing`` and ``unconfirmed`` are retried until the deadline.  It
+        is compared against the tag and launch generation persisted before the
+        spawn.
         """
         deadline = time.monotonic() + RECEIPT_WAIT
         while True:
             verdict = receipt.validate(
                 path, job_id=job_id, tag=tag, generation=generation
             )
-            if verdict.state != receipt.MISSING or time.monotonic() >= deadline:
+            transient = verdict.state in (receipt.MISSING, receipt.UNCONFIRMED)
+            if not transient or time.monotonic() >= deadline:
                 return verdict
             await asyncio.sleep(0.005)
 
@@ -898,11 +904,20 @@ class Supervisor:
             } if row["worker_pid"] else None,
             "verified": False,
             # The durable launch receipt: the only record written *before* the
-            # worker task ran.  "durable" means the accepted receipt payload is
-            # stored in the journal as well as in the receipts directory.
+            # worker task ran.  ``durable`` is the writer's confirmation that the
+            # receipt reached the disk - a merely visible file is not durable and
+            # is never reported as such.  Even a durable receipt proves launch
+            # identity only: it is written before execve, so the worker command
+            # having executed is observable only as the child's exit status (the
+            # launcher exits 78 instead of exec'ing when it cannot record one).
             "launch_receipt": {
                 "state": row["receipt_state"],
-                "durable": row["receipt"] is not None,
+                "durable": row["receipt_state"] in receipt.CONFIRMED,
+                "proves_identity": row["receipt_state"] == receipt.OK,
+                "worker_executed": (
+                    None if row["exit_code"] is None
+                    else row["exit_code"] != receipt.REFUSED_EXIT
+                ),
             },
             # False when this job's latest transition failed to persist:
             # effective state is reported as "unknown" alongside last_durable_state.

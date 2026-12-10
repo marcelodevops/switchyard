@@ -8,17 +8,24 @@ launcher, which is the process that will *become* the worker:
    the supervisor handed it;
 2. record its own pid, kernel start token, tag, job id and launch generation
    atomically and durably (``receipt.write``), which raises instead of leaving a
-   receipt that a crash could revoke;
+   receipt that a crash could revoke, and which only returns once the receipt's
+   directory entry *and* its confirmation record are on disk;
 3. only then ``execve`` the real worker argv.
 
 ``execve`` keeps the pid and the start token, so the receipt written here
 describes the process that runs the worker task.  Because step 3 never happens
 when step 2 fails, a missing receipt means the worker task did not run.
 
+What the receipt cannot say.  It is written *before* ``execve`` (its payload
+says ``phase: pre-exec``), so it is evidence of launch identity, never of the
+worker command having executed.  Whether the worker ran is observable only from
+the outside, as this process's exit status.
+
 Exit code 78 (``EX_CONFIG``) means the launch was refused before the worker task
-executed: the receipt could not be written *durably* (a failed open, a short
-write, a full disk, or a directory that cannot be fsynced).  Nothing durable was
-recorded, so recovery treats the job as unresolved rather than as "never ran".
+executed: the receipt could not be written *durably* (a failed or contended
+lock, a failed open, a short write, a full disk, or a directory that cannot be
+fsynced).  Nothing durable was recorded, so recovery treats the job as
+unresolved rather than as "never ran".
 """
 from __future__ import annotations
 
@@ -34,7 +41,7 @@ if str(ROOT) not in sys.path:
 
 from experiments.supervisor import identity, receipt  # noqa: E402
 
-EXIT_CONFIG = 78
+EXIT_CONFIG = receipt.REFUSED_EXIT
 
 
 def _fail(message: str) -> int:
@@ -68,7 +75,7 @@ def main(argv: list[str]) -> int:
         return _fail(f"launch receipt could not be recorded: {exc}")
     # The worker task executes only after the receipt is durable.  Nothing is
     # written to the job log here: the log must stay the worker's own output.
-    assert record.pid == pid
+    assert record.pid == pid and record.phase == receipt.PRE_EXEC
     try:
         os.execvpe(argv[0], argv, os.environ)
     except OSError as exc:  # pragma: no cover - only on a broken worker argv
