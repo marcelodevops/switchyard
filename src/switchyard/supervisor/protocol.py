@@ -61,3 +61,33 @@ def require_bool(args: dict, key: str, default: bool = False) -> bool:
     if type(value) is not bool:
         raise ProtocolError("bad_request", f"{key} must be a boolean")
     return value
+
+
+def require_int(
+    args: dict,
+    key: str,
+    *,
+    default: int | None = None,
+    min_value: int | None = None,
+    max_value: int | None = None,
+) -> int:
+    value = default if key not in args else args[key]
+    if type(value) is not int:
+        raise ProtocolError("bad_request", f"{key} must be an integer")
+    if min_value is not None and value < min_value:
+        raise ProtocolError("bad_request", f"{key} must be >= {min_value}")
+    if max_value is not None and value > max_value:
+        raise ProtocolError("bad_request", f"{key} must be <= {max_value}")
+    return value
+
+
+def require_optional_int(
+    args: dict,
+    key: str,
+    *,
+    min_value: int | None = None,
+    max_value: int | None = None,
+) -> int | None:
+    if key not in args or args[key] is None:
+        return None
+    return require_int(args, key, min_value=min_value, max_value=max_value)
