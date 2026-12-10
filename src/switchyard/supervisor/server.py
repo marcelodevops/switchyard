@@ -688,34 +688,35 @@ class Supervisor:
 
         verdict, ident = self._launch_evidence(row, live=True)
         if verdict.ok and ident is not None:
-            if ident.verify():
-                worker_alive: bool | str = True
-                identity_verified = True
-            elif (not ident.is_running()) or (identity.start_token(ident.pid) != ident.start_token):
-                worker_alive = False
+            if not ident.is_running():
+                worker_alive: bool | str = False
                 identity_verified = True
             else:
-                worker_alive = "unknown"
-                identity_verified = False
+                observed_token = identity.start_token(ident.pid)
+                if observed_token is None:
+                    worker_alive = "unknown"
+                    identity_verified = False
+                elif observed_token != ident.start_token:
+                    worker_alive = False
+                    identity_verified = True
+                elif identity.environment_tag(ident.pid) == ident.tag:
+                    worker_alive = True
+                    identity_verified = True
+                else:
+                    worker_alive = "unknown"
+                    identity_verified = False
         else:
             worker_alive = "unknown"
             identity_verified = False
 
-        if verdict.state != receipt.MISSING and not verdict.ok:
-            effective_receipt_state = verdict.state
-        elif row["receipt_state"] is not None:
-            effective_receipt_state = row["receipt_state"]
-        else:
-            effective_receipt_state = verdict.state
-
         if row["exit_code"] is None:
             pre_exec_refusal: bool | str = "unknown"
-        elif effective_receipt_state == receipt.OK:
+        elif verdict.ok:
             pre_exec_refusal = False
-        elif row["exit_code"] == receipt.REFUSED_EXIT and effective_receipt_state == receipt.MISSING:
-            pre_exec_refusal = True
         else:
             pre_exec_refusal = "unknown"
+
+        historical_state = row["receipt_state"]
 
         return {
             "job_id": row["job_id"],
@@ -737,11 +738,15 @@ class Supervisor:
             "worker_alive": worker_alive,
             "identity_verified": identity_verified,
             "launch_receipt": {
-                "state": effective_receipt_state,
-                "durable": effective_receipt_state in receipt.CONFIRMED,
-                "proves_identity": effective_receipt_state == receipt.OK,
+                "state": verdict.state,
+                "durable": verdict.state in receipt.CONFIRMED,
+                "proves_identity": verdict.ok,
                 "proves_execve": False,
                 "launch_generation": row["launch_generation"],
+            },
+            "historical_receipt": {
+                "state": historical_state,
+                "durable": historical_state in receipt.CONFIRMED if historical_state is not None else False,
             },
             "execution_evidence": {
                 "exit_code": row["exit_code"],
