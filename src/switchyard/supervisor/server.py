@@ -519,8 +519,11 @@ class Supervisor:
             raise ProtocolError("storage_unavailable", str(exc)) from exc
 
         if has_file or offset > 0 or limit is not None:
+            finalized = row["state"] not in ("queued", "running")
             try:
-                chunk = self.output_store.read(job_id, offset=offset, limit=limit)
+                chunk = self.output_store.read(
+                    job_id, offset=offset, limit=limit, finalized=finalized
+                )
             except OutputValidationError as exc:
                 raise ProtocolError("bad_request", str(exc)) from exc
             except OutputStorageError as exc:

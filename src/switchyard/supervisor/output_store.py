@@ -50,9 +50,9 @@ def validate_job_id(job_id: str) -> str:
     return job_id
 
 
-def _trim_incomplete_utf8(chunk: bytes, *, at_eof: bool) -> bytes:
-    """Trim a trailing incomplete UTF-8 sequence unless at EOF."""
-    if at_eof or not chunk:
+def _trim_incomplete_utf8(chunk: bytes, *, flush_incomplete: bool) -> bytes:
+    """Trim a trailing incomplete UTF-8 sequence unless finalized at EOF."""
+    if flush_incomplete or not chunk:
         return chunk
     if chunk[-1] < 0x80:
         return chunk
@@ -149,7 +149,7 @@ class OutputStore:
         try:
             fd = os.open(meta_path, os.O_RDONLY | _O_NOFOLLOW)
         except FileNotFoundError:
-            return {"truncated": False, "dropped_bytes": 0}
+            return {"truncated": False, "dropped_bytes": 0, "finalized": False}
         except OSError as exc:
             raise OutputStorageError(f"cannot read output metadata: {exc}") from exc
         try:
@@ -159,20 +159,29 @@ class OutputStore:
             with os.fdopen(fd, "r", encoding="utf-8") as stream:
                 data = json.load(stream)
             if not isinstance(data, dict):
-                return {"truncated": False, "dropped_bytes": 0}
+                return {"truncated": False, "dropped_bytes": 0, "finalized": False}
             return {
                 "truncated": bool(data.get("truncated", False)),
                 "dropped_bytes": int(data.get("dropped_bytes", 0)),
+                "finalized": bool(data.get("finalized", False)),
             }
         except (OSError, json.JSONDecodeError, ValueError) as exc:
             raise OutputStorageError(f"corrupt output metadata: {exc}") from exc
 
-    def _write_meta(self, job_id: str, *, truncated: bool, dropped_bytes: int) -> None:
+    def _write_meta(
+        self,
+        job_id: str,
+        *,
+        truncated: bool,
+        dropped_bytes: int,
+        finalized: bool = False,
+    ) -> None:
         meta_path = self._meta_path(job_id)
         tmp_path = self._safe_path(job_id, ".meta.tmp")
         payload = json.dumps({
             "truncated": truncated,
             "dropped_bytes": dropped_bytes,
+            "finalized": finalized,
             "max_job_bytes": self.max_job_bytes,
         })
         try:
@@ -214,6 +223,17 @@ class OutputStore:
                 remaining = max(0, self.max_job_bytes - current_size)
                 to_write = raw[:remaining]
                 dropped = len(raw) - len(to_write)
+                truncated = meta["truncated"] or dropped > 0
+                total_dropped = meta["dropped_bytes"] + dropped
+                if dropped > 0:
+                    # Persist truncation metadata BEFORE writing the capped chunk so a
+                    # crash between log write and metadata write cannot claim completeness.
+                    self._write_meta(
+                        job_id,
+                        truncated=True,
+                        dropped_bytes=total_dropped,
+                        finalized=meta["finalized"],
+                    )
                 written = 0
                 while written < len(to_write):
                     n = os.write(fd, to_write[written:])
@@ -224,15 +244,13 @@ class OutputStore:
                 total_bytes = current_size + written
             except OutputValidationError:
                 raise
+            except OutputStorageError:
+                raise
             except OSError as exc:
                 raise OutputStorageError(f"failed writing worker output: {exc}") from exc
             finally:
                 os.close(fd)
 
-            truncated = meta["truncated"] or dropped > 0
-            total_dropped = meta["dropped_bytes"] + dropped
-            if truncated:
-                self._write_meta(job_id, truncated=True, dropped_bytes=total_dropped)
             return AppendResult(
                 written_bytes=written,
                 total_bytes=total_bytes,
@@ -240,17 +258,32 @@ class OutputStore:
                 dropped_bytes=total_dropped,
             )
 
+    def finalize(self, job_id: str) -> None:
+        """Mark a job's output stream as finalized (no further bytes will arrive)."""
+        with self._job_lock(validate_job_id(job_id)):
+            meta = self._read_meta(job_id)
+            if not meta["finalized"]:
+                self._write_meta(
+                    job_id,
+                    truncated=meta["truncated"],
+                    dropped_bytes=meta["dropped_bytes"],
+                    finalized=True,
+                )
+
     def read(
         self,
         job_id: str,
         *,
         offset: int = 0,
         limit: int | None = None,
+        finalized: bool = False,
     ) -> OutputChunk:
         """Read a bounded, UTF-8-aligned chunk from ``offset``."""
         validate_job_id(job_id)
         if type(offset) is not int or offset < 0:
             raise OutputValidationError("offset must be a non-negative integer")
+        if type(finalized) is not bool:
+            raise OutputValidationError("finalized must be a boolean")
         if limit is None:
             limit = self.default_read_bytes
         if type(limit) is not int or limit <= 0 or limit > self.max_read_bytes:
@@ -260,6 +293,7 @@ class OutputStore:
         with self._job_lock(job_id):
             log_path = self.log_path(job_id)
             meta = self._read_meta(job_id)
+            is_finalized = finalized or meta["finalized"]
             try:
                 fd = os.open(log_path, os.O_RDONLY | _O_NOFOLLOW)
             except FileNotFoundError:
@@ -285,12 +319,13 @@ class OutputStore:
                     raise OutputValidationError("offset exceeds output size")
                 raw = os.pread(fd, limit, offset)
                 at_eof = (offset + len(raw)) >= total_bytes
-                trimmed = _trim_incomplete_utf8(raw, at_eof=at_eof)
-                if not trimmed and raw and not at_eof and limit < 4:
-                    # Guarantee forward progress for tiny limits on multi-byte UTF-8.
-                    extended = os.pread(fd, 4, offset)
-                    at_eof = (offset + len(extended)) >= total_bytes
-                    trimmed = _trim_incomplete_utf8(extended, at_eof=at_eof)
+                trimmed = _trim_incomplete_utf8(
+                    raw, flush_incomplete=(is_finalized and at_eof)
+                )
+                if not trimmed and raw and (not at_eof or len(raw) == limit):
+                    raise OutputValidationError(
+                        f"read limit ({limit} bytes) is smaller than the next UTF-8 character at offset {offset}"
+                    )
             except OutputValidationError:
                 raise
             except OSError as exc:
@@ -305,6 +340,6 @@ class OutputStore:
             next_offset=next_offset,
             total_bytes=total_bytes,
             has_more=next_offset < total_bytes,
-            truncated=meta["truncated"] or total_bytes >= self.max_job_bytes,
+            truncated=meta["truncated"] or total_bytes > self.max_job_bytes,
             dropped_bytes=meta["dropped_bytes"],
         )
