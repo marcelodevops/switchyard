@@ -357,3 +357,219 @@ def test_backward_compatible_migration_and_p0_reconciliation(tmp_path, capsys):
             _stop_proc(proc2, client2)
     finally:
         shutil.rmtree(state_dir, ignore_errors=True)
+
+
+def test_contradictory_process_identity_rejected_consistently(tmp_path: Path) -> None:
+    """Confirmed receipt with a different PID/start_token must fail corroboration everywhere."""
+    state_dir = _make_state_dir()
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    (workspace / ".git").mkdir()
+    cfg_path = _write_config(state_dir, workspace)
+
+    proc_a = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+    proc_b = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+    try:
+        tok_a = identity.start_token(proc_a.pid)
+        tok_b = identity.start_token(proc_b.pid)
+        assert tok_a and tok_b
+
+        sup = Supervisor(load_config(cfg_path))
+        try:
+            prep = sup.prepare_launch("contra-1", "agy", "w1", workspace.resolve(), "task")
+            sup.store.transition(
+                "contra-1",
+                "running",
+                "",
+                False,
+                "started",
+                worker_pid=proc_a.pid,
+                worker_start=tok_a,
+                worker_tag="tag-a",
+            )
+            rcpt_path = Path(prep["receipt_path"])
+            receipt.write(
+                rcpt_path,
+                job_id="contra-1",
+                pid=proc_b.pid,
+                start_token=tok_b,
+                tag=prep["launch_tag"],
+                generation=prep["launch_generation"],
+            )
+
+            verdict = sup.verify_launch_receipt("contra-1")
+            assert verdict.state == receipt.MISMATCHED
+            assert verdict.ok is False
+
+            res = sup._result({"job_id": "contra-1"})
+            assert res["launch_receipt"]["state"] == receipt.MISMATCHED
+            assert res["launch_receipt"]["proves_identity"] is False
+            assert res["identity_verified"] is False
+            assert res["worker_alive"] == "unknown"
+            assert res["quarantined"] is True
+        finally:
+            sup.close()
+
+        # Restart and verify recovery persists receipt_state="mismatched" and preserves quarantine.
+        sup2 = Supervisor(load_config(cfg_path))
+        try:
+            row = sup2.store.db.execute("SELECT * FROM jobs WHERE job_id=?", ("contra-1",)).fetchone()
+            assert row["state"] == "unknown"
+            assert row["receipt_state"] == receipt.MISMATCHED
+            res2 = sup2._result({"job_id": "contra-1"})
+            assert res2["launch_receipt"]["state"] == receipt.MISMATCHED
+            assert res2["launch_receipt"]["proves_identity"] is False
+            assert res2["identity_verified"] is False
+            assert res2["worker_alive"] == "unknown"
+            assert res2["quarantined"] is True
+        finally:
+            sup2.close()
+    finally:
+        for p in (proc_a, proc_b):
+            p.kill()
+            p.wait(timeout=5)
+        shutil.rmtree(state_dir, ignore_errors=True)
+
+
+def test_live_unknown_worker_liveness_and_recovery_evidence_preservation(tmp_path: Path) -> None:
+    """Recovered unknown jobs report true live worker status and preserve output/truncation."""
+    state_dir = _make_state_dir()
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    (workspace / ".git").mkdir()
+    cfg_path = _write_config(state_dir, workspace)
+
+    worker_proc = None
+    try:
+        repo_src = str(Path(__file__).resolve().parents[1] / "src")
+        sup = Supervisor(load_config(cfg_path))
+        try:
+            prep = sup.prepare_launch("live-unk", "agy", "w1", workspace.resolve(), "long task")
+            env = {**os.environ, "PYTHONPATH": repo_src, **prep["env"]}
+            worker_proc = subprocess.Popen(
+                [*receipt.launcher_argv(), sys.executable, "-c", "import time; time.sleep(30)"],
+                cwd=str(workspace),
+                env=env,
+                start_new_session=True,
+            )
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                if Path(prep["receipt_path"]).exists():
+                    v = receipt.validate(
+                        Path(prep["receipt_path"]),
+                        job_id="live-unk",
+                        tag=prep["launch_tag"],
+                        generation=prep["launch_generation"],
+                    )
+                    if v.ok:
+                        break
+                time.sleep(0.02)
+            ident = identity.capture(worker_proc.pid, prep["launch_tag"])
+            assert ident is not None
+            sup.store.transition(
+                "live-unk",
+                "running",
+                "partial log",
+                True,
+                "running",
+                worker_pid=ident.pid,
+                worker_start=ident.start_token,
+                worker_tag=ident.tag,
+            )
+        finally:
+            sup.close()
+
+        # Restart supervisor while worker_proc is still alive.
+        proc2, client2 = _start_supervisor_proc(cfg_path, state_dir)
+        try:
+            res = client2.result("live-unk")
+            assert res["state"] == "unknown"
+            assert res["worker_alive"] is True
+            assert res["identity_verified"] is True
+            assert res["launch_receipt"]["state"] == receipt.OK
+            assert res["launch_receipt"]["proves_identity"] is True
+            assert res["launch_receipt"]["proves_execve"] is False
+            assert res["verified"] is False
+            assert res["quarantined"] is True
+            assert res["output"] == "partial log"
+            assert res["truncated"] is True
+
+            # Kill the worker and confirm liveness transitions to False while state stays unknown.
+            worker_proc.kill()
+            worker_proc.wait(timeout=5)
+            worker_proc = None
+
+            res_after = client2.result("live-unk")
+            assert res_after["state"] == "unknown"
+            assert res_after["worker_alive"] is False
+            assert res_after["identity_verified"] is True
+            assert res_after["quarantined"] is True
+        finally:
+            _stop_proc(proc2, client2)
+    finally:
+        if worker_proc is not None:
+            worker_proc.kill()
+            worker_proc.wait(timeout=5)
+        shutil.rmtree(state_dir, ignore_errors=True)
+
+
+def test_exit_code_78_evidence_separation(tmp_path: Path) -> None:
+    """Exit code 78 alone must not infer pre-exec refusal when launch receipt is confirmed."""
+    state_dir = _make_state_dir()
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    (workspace / ".git").mkdir()
+    cfg_path = _write_config(state_dir, workspace)
+
+    proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+    try:
+        tok = identity.start_token(proc.pid)
+        assert tok
+
+        sup = Supervisor(load_config(cfg_path))
+        try:
+            # 1. Confirmed OK receipt + exit_code=78 -> pre_exec_refusal is False
+            p1 = sup.prepare_launch("exit78-ok", "agy", "w1", workspace.resolve(), "task")
+            receipt.write(
+                Path(p1["receipt_path"]),
+                job_id="exit78-ok",
+                pid=proc.pid,
+                start_token=tok,
+                tag=p1["launch_tag"],
+                generation=p1["launch_generation"],
+            )
+            sup.store.transition(
+                "exit78-ok",
+                "running",
+                "",
+                False,
+                "running",
+                worker_pid=proc.pid,
+                worker_start=tok,
+                worker_tag=p1["launch_tag"],
+            )
+            sup.store.transition("exit78-ok", "failed", "", False, "worker exited 78", exit_code=78)
+            r1 = sup._result({"job_id": "exit78-ok"})
+            assert r1["launch_receipt"]["proves_identity"] is True
+            assert r1["execution_evidence"] == {"exit_code": 78, "pre_exec_refusal": False}
+
+            # 2. Missing receipt + exit_code=78 -> pre_exec_refusal is True
+            sup.prepare_launch("exit78-missing", "agy", "w1", workspace.resolve(), "task")
+            sup.store.transition("exit78-missing", "running", "", False, "running")
+            sup.store.transition("exit78-missing", "failed", "", False, "exited 78", exit_code=78)
+            r2 = sup._result({"job_id": "exit78-missing"})
+            assert r2["launch_receipt"]["state"] == receipt.MISSING
+            assert r2["execution_evidence"] == {"exit_code": 78, "pre_exec_refusal": True}
+
+            # 3. Missing receipt + exit_code=1 -> pre_exec_refusal is "unknown"
+            sup.prepare_launch("exit1-missing", "agy", "w1", workspace.resolve(), "task")
+            sup.store.transition("exit1-missing", "running", "", False, "running")
+            sup.store.transition("exit1-missing", "failed", "", False, "exited 1", exit_code=1)
+            r3 = sup._result({"job_id": "exit1-missing"})
+            assert r3["execution_evidence"] == {"exit_code": 1, "pre_exec_refusal": "unknown"}
+        finally:
+            sup.close()
+    finally:
+        proc.kill()
+        proc.wait(timeout=5)
+        shutil.rmtree(state_dir, ignore_errors=True)
