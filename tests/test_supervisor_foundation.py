@@ -1,4 +1,5 @@
 """Regression tests for P1.4a production supervisor foundation."""
+import asyncio
 import json
 import os
 from pathlib import Path
@@ -8,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from unittest.mock import patch
 
 import pytest
 
@@ -17,7 +19,7 @@ from switchyard.reconcile_cli import main as reconcile_cli_main
 from switchyard.registry import WorkerRegistry
 from switchyard.supervisor import (
     Heartbeat, ProtocolError, Supervisor, SupervisorClient,
-    SupervisorUnavailable, load_config,
+    SupervisorConfig, SupervisorUnavailable, load_config,
 )
 
 
@@ -140,8 +142,15 @@ def test_supervisor_and_legacy_dispatch_bridge_mutually_exclude_same_journal(tmp
         cfg = load_config(cfg_path)
         proc, client = _start_supervisor_proc(cfg_path, state_dir)
         try:
-            with pytest.raises(ValueError, match="another dispatch server"):
+            with pytest.raises(ValueError, match="another supervisor owns this state directory"):
                 Supervisor(cfg)
+            other_dir = _make_state_dir()
+            try:
+                other_cfg = load_config(_write_config(other_dir, root, state_db=db_path))
+                with pytest.raises(ValueError, match="another dispatch server"):
+                    Supervisor(other_cfg)
+            finally:
+                shutil.rmtree(other_dir, ignore_errors=True)
             with pytest.raises(ValueError, match="another dispatch server"):
                 DispatchBridge(WorkerRegistry(), {"w1": root}, db_path)
         finally:
@@ -281,5 +290,129 @@ def test_supervisor_config_validation_and_private_dir(tmp_path):
         cfg = load_config(_write_config(state_dir, root))
         with pytest.raises(ValueError, match="chmod 700"):
             Supervisor(cfg)
+    finally:
+        shutil.rmtree(state_dir, ignore_errors=True)
+
+
+def test_two_supervisors_different_dbs_cannot_share_state_dir(tmp_path):
+    root = tmp_path / "repo"
+    root.mkdir()
+    (root / ".git").mkdir()
+    state_dir = _make_state_dir()
+    db1 = tmp_path / "db1.sqlite3"
+    db2 = tmp_path / "db2.sqlite3"
+    try:
+        cfg1 = _write_config(state_dir, root, state_db=db1)
+        proc1, client1 = _start_supervisor_proc(cfg1, state_dir)
+        try:
+            original_token = (state_dir / "token").read_text()
+            original_gen = client1.ping()["supervisor_generation"]
+
+            cfg2 = load_config(_write_config(state_dir, root, state_db=db2))
+            with pytest.raises(ValueError, match="another supervisor owns this state directory"):
+                Supervisor(cfg2)
+
+            # First supervisor's token, socket, and liveness remain intact.
+            assert (state_dir / "token").read_text() == original_token
+            assert (state_dir / "supervisor.sock").exists()
+            assert client1.ping()["supervisor_generation"] == original_gen
+        finally:
+            _stop_proc(proc1, client1)
+    finally:
+        shutil.rmtree(state_dir, ignore_errors=True)
+
+
+def test_socket_lifecycle_rejects_invalid_paths_files_symlinks_and_cleans_stale(tmp_path):
+    root = tmp_path / "repo"
+    root.mkdir()
+    (root / ".git").mkdir()
+    state_dir = _make_state_dir()
+    try:
+        # 1. Socket outside state_dir is rejected by load_config and Supervisor.
+        outside_cfg = state_dir / "outside.toml"
+        outside_sock = tmp_path / "outside.sock"
+        outside_cfg.write_text(
+            f"[supervisor]\nstate_dir = {json.dumps(str(state_dir))}\n"
+            f"socket = {json.dumps(str(outside_sock))}\n"
+            f"[workspaces]\nw1 = {json.dumps(str(root))}\n"
+        )
+        with pytest.raises(ValueError, match="inside state_dir"):
+            load_config(outside_cfg)
+
+        direct_cfg = SupervisorConfig(
+            state_dir=state_dir,
+            state_db=state_dir / "dispatch.sqlite3",
+            socket_path=outside_sock,
+            workspaces={"w1": root.resolve()},
+        )
+        with pytest.raises(ValueError, match="inside state_dir"):
+            Supervisor(direct_cfg)
+
+        # 2. Regular file at socket_path is rejected without unlinking, and lock is released.
+        cfg = load_config(_write_config(state_dir, root))
+        sock_path = cfg.socket_path
+        sock_path.write_text("not a socket")
+        with pytest.raises(ValueError, match="not a socket"):
+            Supervisor(cfg)
+        assert sock_path.read_text() == "not a socket"
+        sock_path.unlink()
+
+        # 3. Symlink at socket_path is rejected without unlinking, and lock is released.
+        target = state_dir / "target"
+        target.write_text("keep")
+        sock_path.symlink_to(target)
+        with pytest.raises(ValueError, match="symlink"):
+            Supervisor(cfg)
+        assert sock_path.is_symlink()
+        sock_path.unlink()
+
+        # 4. Stale socket left by a crashed owner is cleaned only after exclusive lock acquisition.
+        stale = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        stale.bind(str(sock_path))
+        stale.close()
+        assert sock_path.is_socket()
+
+        sup = Supervisor(cfg)
+        sup.close()
+        # Start real server to confirm stale socket is replaced and served cleanly.
+        proc, client = _start_supervisor_proc(_write_config(state_dir, root), state_dir)
+        try:
+            assert client.ping()["journal_healthy"] is True
+        finally:
+            _stop_proc(proc, client)
+    finally:
+        shutil.rmtree(state_dir, ignore_errors=True)
+
+
+def test_startup_failure_releases_state_and_journal_locks(tmp_path):
+    root = tmp_path / "repo"
+    root.mkdir()
+    (root / ".git").mkdir()
+    state_dir = _make_state_dir()
+    db_path = tmp_path / "shared.sqlite3"
+    try:
+        cfg_path = _write_config(state_dir, root, state_db=db_path)
+        cfg = load_config(cfg_path)
+
+        # 1. If JobStore fails (held by DispatchBridge), Supervisor must release state_dir lock.
+        bridge = DispatchBridge(WorkerRegistry(), {"w1": root}, db_path)
+        try:
+            with pytest.raises(ValueError, match="another dispatch server"):
+                Supervisor(cfg)
+        finally:
+            bridge.close()
+
+        # State directory lock was released on failure, so a new Supervisor can now start.
+        sup = Supervisor(cfg)
+        sup.close()
+
+        # 2. If serve() fails while binding socket, both locks are released cleanly.
+        sup2 = Supervisor(cfg)
+        with patch("asyncio.start_unix_server", side_effect=OSError("bind failed")):
+            with pytest.raises(OSError, match="bind failed"):
+                asyncio.run(sup2.serve())
+
+        sup3 = Supervisor(cfg)
+        sup3.close()
     finally:
         shutil.rmtree(state_dir, ignore_errors=True)
