@@ -1,0 +1,527 @@
+"""Production persistent local supervisor foundation (P1.4a).
+
+Establishes a single authoritative owner of ``switchyard.job_store.JobStore``
+with UDS health/inspection endpoints, exclusive ownership, graceful shutdown,
+and preserved P0 quarantine and reconciliation semantics.
+"""
+from __future__ import annotations
+
+import argparse
+import asyncio
+from dataclasses import dataclass
+import fcntl
+import hmac
+import json
+import os
+from pathlib import Path
+import platform
+import secrets
+import signal
+import socket
+import sqlite3
+import stat
+import struct
+import subprocess
+import sys
+import time
+import tomllib
+import uuid
+
+from ..agy_worker import AgyWorker
+from ..config import build_registry_from_config
+from ..copilot_worker import CopilotWorker
+from ..job_store import JobStore, UNRESOLVED_STATES
+from ..json_cli_worker import CodexWorker, OpenCodeWorker
+from ..qoder_worker import QoderWorker
+from ..registry import WorkerRegistry
+from .protocol import (
+    ProtocolError, decode_request, encode_error, encode_ok,
+    require_bool, require_str,
+)
+
+CLI_WORKERS = (AgyWorker, CopilotWorker, QoderWorker, CodexWorker, OpenCodeWorker)
+SOCKET_PATH_LIMIT = 100  # macOS sun_path is 104 bytes including NUL
+
+
+def _supervisor_start_token(pid: int) -> str | None:
+    """Return an opaque kernel start-time token for the supervisor PID."""
+    if not isinstance(pid, int) or pid <= 0:
+        return None
+    system = platform.system()
+    if system == "Darwin":
+        try:
+            completed = subprocess.run(
+                ["ps", "-p", str(pid), "-o", "lstart="],
+                capture_output=True, text=True, timeout=5, check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return None
+        if completed.returncode != 0 or not completed.stdout.strip():
+            return None
+        return " ".join(completed.stdout.strip().split())
+    if system == "Linux":
+        try:
+            raw = open(f"/proc/{pid}/stat", "rb").read()
+            fields = raw[raw.rindex(b")") + 2:].split()
+        except (OSError, ValueError):
+            return None
+        if len(fields) < 20:
+            return None
+        return fields[19].decode("ascii", "replace")
+    return None
+
+
+def _check_private_dir(path: Path) -> None:
+    if os.path.islink(path):
+        raise ValueError(f"supervisor state directory must not be a symlink: {path}")
+    if path.stat().st_mode & 0o077:
+        raise ValueError(f"supervisor state directory must be private (chmod 700): {path}")
+
+
+def _validate_socket_path(state_dir: Path, socket_path: Path) -> Path:
+    if not socket_path.is_absolute():
+        raise ValueError("socket must be absolute")
+    if os.path.islink(socket_path):
+        raise ValueError("socket path must not be a symlink")
+    if socket_path.name in ("", ".", ".."):
+        raise ValueError("invalid socket filename")
+    resolved_dir = state_dir.resolve(strict=False)
+    if socket_path.parent.resolve(strict=False) != resolved_dir:
+        raise ValueError("socket must be placed directly inside state_dir")
+    canonical = resolved_dir / socket_path.name
+    if len(str(canonical).encode("utf-8")) > SOCKET_PATH_LIMIT:
+        raise ValueError(f"socket path exceeds {SOCKET_PATH_LIMIT} bytes")
+    return canonical
+
+
+def _prepare_socket(socket_path: Path, *, unlink_stale: bool) -> None:
+    try:
+        st = os.lstat(socket_path)
+    except FileNotFoundError:
+        return
+    if stat.S_ISLNK(st.st_mode):
+        raise ValueError("socket path must not be a symlink")
+    if not stat.S_ISSOCK(st.st_mode):
+        raise ValueError("socket path exists and is not a socket")
+    if unlink_stale:
+        socket_path.unlink()
+
+
+def peer_uid(sock: socket.socket) -> int | None:
+    """Kernel-verified uid of the peer connected to a Unix domain socket."""
+    if sys.platform == "darwin":
+        try:
+            raw = sock.getsockopt(0, 0x001, 84)  # SOL_LOCAL, LOCAL_PEERCRED
+            return struct.unpack("=Ii", raw[:8])[1]
+        except OSError:
+            return None
+    if sys.platform.startswith("linux"):
+        try:
+            _pid, uid, _gid = struct.unpack("3i", sock.getsockopt(socket.SOL_SOCKET, 17, 12))
+            return uid
+        except OSError:
+            return None
+    return None
+
+
+class Heartbeat:
+    """Atomic heartbeat file in the supervisor state directory."""
+
+    def __init__(self, state_dir: Path):
+        self.path = Path(state_dir) / "heartbeat.json"
+        self._tmp = self.path.with_suffix(".tmp")
+
+    def write(self, payload: dict) -> None:
+        payload = {**payload, "updated_at": time.time()}
+        fd = os.open(self._tmp, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            json.dump(payload, stream)
+        os.replace(self._tmp, self.path)
+
+    def read(self) -> dict | None:
+        try:
+            return json.loads(self.path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return None
+
+
+@dataclass(frozen=True)
+class SupervisorConfig:
+    state_dir: Path
+    state_db: Path
+    socket_path: Path
+    workspaces: dict[str, Path]
+    workers_config: Path | None = None
+    heartbeat_interval: float = 0.25
+    max_jobs: int = 128
+
+
+def load_config(path: Path) -> SupervisorConfig:
+    with Path(path).open("rb") as stream:
+        data = tomllib.load(stream)
+    allowed = {"supervisor", "workspaces"}
+    if set(data) - allowed:
+        raise ValueError(f"unexpected config keys: {sorted(set(data) - allowed)}")
+    sup = data.get("supervisor", {})
+    if not isinstance(sup, dict) or "state_dir" not in sup:
+        raise ValueError("[supervisor] state_dir is required")
+    state_dir = Path(sup["state_dir"])
+    if not state_dir.is_absolute():
+        raise ValueError("state_dir must be absolute")
+    state_db = Path(sup.get("state_db", state_dir / "dispatch.sqlite3"))
+    if not state_db.is_absolute():
+        raise ValueError("state_db must be absolute")
+    socket_path = _validate_socket_path(
+        state_dir,
+        Path(sup.get("socket", state_dir / "supervisor.sock")),
+    )
+    workers_cfg = sup.get("workers_config")
+    workers_path: Path | None = None
+    if workers_cfg is not None:
+        if not isinstance(workers_cfg, str) or not Path(workers_cfg).is_absolute():
+            raise ValueError("workers_config must be an absolute path")
+        workers_path = Path(workers_cfg)
+    heartbeat_interval = sup.get("heartbeat_interval", 0.25)
+    if type(heartbeat_interval) not in (int, float) or not 0.05 <= heartbeat_interval <= 60:
+        raise ValueError("heartbeat_interval must be between 0.05 and 60 seconds")
+    max_jobs = sup.get("max_jobs", 128)
+    if type(max_jobs) is not int or max_jobs <= 0:
+        raise ValueError("max_jobs must be a positive integer")
+    raw_workspaces = data.get("workspaces", {})
+    if not isinstance(raw_workspaces, dict) or not raw_workspaces:
+        raise ValueError("at least one workspace must be configured")
+    workspaces: dict[str, Path] = {}
+    for name, value in raw_workspaces.items():
+        if not isinstance(name, str) or not name or not isinstance(value, str):
+            raise ValueError("workspace aliases must map to absolute paths")
+        root = Path(value)
+        if not root.is_absolute():
+            raise ValueError("workspace paths must be absolute")
+        resolved = root.resolve(strict=True)
+        if not resolved.is_dir() or not (resolved / ".git").exists():
+            raise ValueError(f"workspace {name!r} is not an existing Git checkout or worktree")
+        workspaces[name] = resolved
+    return SupervisorConfig(
+        state_dir=state_dir.resolve(),
+        state_db=state_db.expanduser().resolve(),
+        socket_path=socket_path,
+        workspaces=workspaces,
+        workers_config=workers_path,
+        heartbeat_interval=float(heartbeat_interval),
+        max_jobs=max_jobs,
+    )
+
+
+class Supervisor:
+    """Single authoritative owner of the durable JobStore."""
+
+    def __init__(self, config: SupervisorConfig):
+        self.config = config
+        self.generation = uuid.uuid4().hex
+        self.start_token = _supervisor_start_token(os.getpid())
+        self._closed = False
+        self._state_lock = None
+        self.store = None
+        if os.path.islink(self.config.state_dir):
+            raise ValueError(f"supervisor state directory must not be a symlink: {self.config.state_dir}")
+        self.config.state_dir.mkdir(parents=True, mode=0o700, exist_ok=True)
+        _check_private_dir(self.config.state_dir)
+        _validate_socket_path(self.config.state_dir, self.config.socket_path)
+
+        lock_path = self.config.state_dir / "supervisor.lock"
+        if os.path.islink(lock_path):
+            raise ValueError("supervisor state lock must not be a symlink")
+        self._state_lock = os.fdopen(
+            os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600), "r+b"
+        )
+        try:
+            if os.fstat(self._state_lock.fileno()).st_mode & 0o077:
+                raise ValueError("supervisor state lock must be private (chmod 600)")
+            try:
+                fcntl.flock(self._state_lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as exc:
+                raise ValueError("another supervisor owns this state directory") from exc
+            _prepare_socket(self.config.socket_path, unlink_stale=False)
+            self.registry = (
+                build_registry_from_config(config.workers_config)
+                if config.workers_config is not None else WorkerRegistry()
+            )
+            # Reuses JobStore directly: enforces single-owner flock on <state_db>.lock
+            # + legacy DB lock probe, and transitions leftover queued/running -> unknown.
+            self.store = JobStore(config.state_db)
+            self.heartbeat = Heartbeat(config.state_dir)
+            self.token = secrets.token_hex(32)
+            self.reservations: dict[Path, set[str]] = {}
+            self.journal_healthy = True
+            self.started_monotonic = time.monotonic()
+            self.stop_event = asyncio.Event()
+            self._heartbeat_task: asyncio.Task | None = None
+            self._server: asyncio.AbstractServer | None = None
+            for row in self.store.visible():
+                if row["state"] in ("queued", "running", *UNRESOLVED_STATES):
+                    self._reserve(Path(row["root"]), row["job_id"])
+        except BaseException:
+            self.close()
+            raise
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        if self.store is not None:
+            try:
+                self.store.close()
+            except Exception:
+                pass
+        if self._state_lock is not None:
+            try:
+                self._state_lock.close()
+            except Exception:
+                pass
+
+    def _reserve(self, root: Path, job_id: str) -> None:
+        self.reservations.setdefault(root, set()).add(job_id)
+
+    def _release(self, root: Path, job_id: str) -> None:
+        owners = self.reservations.get(root)
+        if owners is None:
+            return
+        owners.discard(job_id)
+        if not owners:
+            self.reservations.pop(root, None)
+
+    def _holders(self, root: Path) -> frozenset[str]:
+        return frozenset(self.reservations.get(root, ()))
+
+    def _write_token(self) -> None:
+        path = self.config.state_dir / "token"
+        fd = os.open(path, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            stream.write(self.token + "\n")
+        os.chmod(path, 0o600)
+
+    def _write_heartbeat(self, state: str) -> None:
+        self.heartbeat.write({
+            "generation": self.generation,
+            "pid": os.getpid(),
+            "start_token": self.start_token,
+            "state": state,
+            "state_db": str(self.config.state_db),
+            "uptime_seconds": round(time.monotonic() - self.started_monotonic, 3),
+            "journal_healthy": self.journal_healthy,
+        })
+
+    async def _beat(self) -> None:
+        while True:
+            self._write_heartbeat("running")
+            await asyncio.sleep(self.config.heartbeat_interval)
+
+    async def serve(self) -> None:
+        socket_path = self.config.socket_path
+        try:
+            self._write_token()
+            _prepare_socket(socket_path, unlink_stale=True)
+            self._server = await asyncio.start_unix_server(
+                self._handle, path=str(socket_path), backlog=64
+            )
+            os.chmod(socket_path, 0o600)
+            self._write_heartbeat("running")
+            loop = asyncio.get_running_loop()
+            for sig in (signal.SIGTERM, signal.SIGINT):
+                try:
+                    loop.add_signal_handler(sig, self.stop_event.set)
+                except NotImplementedError:  # pragma: no cover
+                    pass
+            self._heartbeat_task = asyncio.create_task(self._beat())
+            print(f"supervisor {self.generation} listening on {socket_path}", flush=True)
+            await self.stop_event.wait()
+        finally:
+            await self._shutdown()
+
+    async def _shutdown(self) -> None:
+        bound = self._server is not None
+        if bound:
+            self._server.close()
+            await self._server.wait_closed()
+        if self._heartbeat_task is not None:
+            self._heartbeat_task.cancel()
+            try:
+                await self._heartbeat_task
+            except (asyncio.CancelledError, Exception):
+                pass
+        if bound:
+            self.config.socket_path.unlink(missing_ok=True)
+            self._write_heartbeat("stopped")
+        self.close()
+
+    async def _handle(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            raw_socket = writer.get_extra_info("socket")
+            uid = peer_uid(raw_socket) if raw_socket is not None else None
+            if uid is None or uid != os.getuid():
+                raise ProtocolError("unauthorized", "peer credentials unavailable or uid mismatch")
+            line = await asyncio.wait_for(reader.readline(), timeout=10)
+            request = decode_request(line)
+            result = await self._dispatch(request)
+            writer.write(encode_ok(result))
+        except ProtocolError as exc:
+            writer.write(encode_error(exc.code, exc.message))
+        except asyncio.TimeoutError:
+            writer.write(encode_error("timeout", "request read timed out"))
+        except (ConnectionResetError, BrokenPipeError):
+            return
+        except Exception:
+            writer.write(encode_error("internal", "supervisor error; inspect supervisor logs"))
+        finally:
+            try:
+                await writer.drain()
+            except (ConnectionResetError, BrokenPipeError):
+                pass
+            writer.close()
+
+    async def _dispatch(self, request: dict) -> dict:
+        if not hmac.compare_digest(request["token"], self.token):
+            raise ProtocolError("unauthorized", "invalid supervisor token")
+        op = request["op"]
+        args = request["args"]
+        if op == "ping":
+            return self._ping()
+        if op == "targets":
+            return {
+                "workers": [
+                    {"name": w.name, "available": bool(w.is_available()),
+                     "capabilities": sorted(w.capabilities)}
+                    for w in self.registry.list_workers() if isinstance(w, CLI_WORKERS)
+                ],
+                "workspaces": sorted(self.config.workspaces),
+                "execution_boundary": "working directory only; not a sandbox",
+                "supervisor_generation": self.generation,
+            }
+        if op == "list":
+            return self._list()
+        if op == "result":
+            return self._result(args)
+        if op == "stop":
+            asyncio.get_running_loop().call_later(0.05, self.stop_event.set)
+            return {"generation": self.generation, "stopping": True}
+        raise ProtocolError("unknown_op", "unknown operation")
+
+    def _ping(self) -> dict:
+        return {
+            "supervisor_pid": os.getpid(),
+            "supervisor_start_token": self.start_token,
+            "supervisor_generation": self.generation,
+            "state_dir": str(self.config.state_dir),
+            "state_db": str(self.config.state_db),
+            "socket_path": str(self.config.socket_path),
+            "heartbeat_interval": self.config.heartbeat_interval,
+            "uptime_seconds": round(time.monotonic() - self.started_monotonic, 3),
+            "journal_healthy": self.journal_healthy,
+            "quarantined_workspaces": sorted(str(p) for p in self.reservations),
+            "platform": sys.platform,
+        }
+
+    def _list(self) -> dict:
+        jobs = [
+            {
+                "job_id": row["job_id"],
+                "worker": row["worker"],
+                "workspace": row["workspace"],
+                "state": row["state"],
+                "quarantined": row["job_id"] in self._holders(Path(row["root"])),
+                "state_persisted": True,
+                "created_at": row["created_at"],
+                "updated_at": row["updated_at"],
+            }
+            for row in self.store.visible()
+        ]
+        return {
+            "jobs": jobs,
+            "journal_healthy": self.journal_healthy,
+            "supervisor_generation": self.generation,
+        }
+
+    def _result(self, args: dict) -> dict:
+        job_id = require_str(args, "job_id")
+        forget = require_bool(args, "forget", default=False)
+        row = self.store.db.execute("SELECT * FROM jobs WHERE job_id=?", (job_id,)).fetchone()
+        if row is None or row["forgotten"]:
+            raise ProtocolError("unknown_job", "unknown job or invalid request")
+        if forget:
+            if row["state"] not in ("succeeded", "failed", "reconciled"):
+                raise ProtocolError("unresolved_job", "cannot forget an active or unresolved job")
+            try:
+                self.store.forget(job_id)
+            except (OSError, sqlite3.Error) as exc:
+                self.journal_healthy = False
+                raise ProtocolError("journal_unavailable", f"journal write failed: {exc}") from exc
+            self._release(Path(row["root"]), job_id)
+        return {
+            "job_id": row["job_id"],
+            "worker": row["worker"],
+            "workspace": row["workspace"],
+            "state": row["state"],
+            "output": row["output"],
+            "truncated": bool(row["truncated"]),
+            "quarantined": row["job_id"] in self._holders(Path(row["root"])),
+            "reconciliation": self.store.reconciliation(job_id),
+            "history": self.store.history(job_id),
+            "verified": False,
+            "state_persisted": True,
+            "journal_healthy": self.journal_healthy,
+            "supervisor_generation": self.generation,
+        }
+
+
+def cmd_run(config_path: Path) -> int:
+    config = load_config(config_path)
+    try:
+        supervisor = Supervisor(config)
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    try:
+        asyncio.run(supervisor.serve())
+    except KeyboardInterrupt:
+        pass
+    finally:
+        supervisor.close()
+    return 0
+
+
+def cmd_stop(config_path: Path) -> int:
+    from .client import SupervisorClient, SupervisorUnavailable
+
+    config = load_config(config_path)
+    try:
+        print(json.dumps(SupervisorClient(config.socket_path, config.state_dir).stop()))
+        return 0
+    except (SupervisorUnavailable, ProtocolError) as exc:
+        print(f"not running: {exc}", file=sys.stderr)
+        return 1
+
+
+def cmd_status(config_path: Path) -> int:
+    from .client import SupervisorClient, SupervisorUnavailable
+
+    config = load_config(config_path)
+    try:
+        print(json.dumps(SupervisorClient(config.socket_path, config.state_dir).ping()))
+        return 0
+    except (SupervisorUnavailable, ProtocolError) as exc:
+        print(f"unreachable: {exc}", file=sys.stderr)
+        return 1
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    sub = parser.add_subparsers(dest="command", required=True)
+    for name in ("run", "stop", "status"):
+        child = sub.add_parser(name)
+        child.add_argument("--config", type=Path, required=True)
+    args = parser.parse_args(argv)
+    return {"run": cmd_run, "stop": cmd_stop, "status": cmd_status}[args.command](args.config)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
