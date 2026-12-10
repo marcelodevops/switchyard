@@ -308,9 +308,16 @@ class Supervisor:
         job_id = row["job_id"]
         launch_tag = row["launch_tag"]
         launch_gen = row["launch_generation"]
+        has_partial_ident = any(
+            row[col] is not None for col in ("worker_pid", "worker_start", "worker_tag")
+        )
         ident = identity.identity_from_row(
             row["worker_pid"], row["worker_start"], row["worker_tag"]
         )
+        if has_partial_ident and ident is None:
+            return receipt.Verdict(
+                receipt.MISMATCHED, "incomplete recorded worker identity in journal"
+            ), None
         if not isinstance(launch_tag, str) or not launch_tag:
             return receipt.Verdict(
                 receipt.MISMATCHED, "job has no persisted pre-launch tag"
@@ -330,6 +337,14 @@ class Supervisor:
         verdict = receipt.validate(
             path, job_id=job_id, tag=launch_tag, generation=launch_gen, live=live
         )
+        if ident is not None and verdict.ok and not receipt.matches(
+            verdict, pid=ident.pid, start_token=ident.start_token, tag=ident.tag
+        ):
+            return receipt.Verdict(
+                receipt.MISMATCHED,
+                "launch receipt pid/start_token/tag contradicts journal worker identity",
+                verdict.receipt,
+            ), ident
         if ident is None and verdict.ok and verdict.receipt is not None:
             ident = identity.ProcessIdentity(
                 verdict.receipt.pid, verdict.receipt.start_token, verdict.receipt.tag
@@ -374,7 +389,14 @@ class Supervisor:
                     "receipt": evidence_json,
                 }
             try:
-                self.store.transition(job_id, "unknown", "", False, reason, **extra)
+                self.store.transition(
+                    job_id,
+                    "unknown",
+                    row["output"],
+                    bool(row["truncated"]),
+                    reason,
+                    **extra,
+                )
             except (OSError, sqlite3.Error):
                 self.journal_healthy = False
 
@@ -664,12 +686,37 @@ class Supervisor:
                 raise ProtocolError("journal_unavailable", f"journal write failed: {exc}") from exc
             self._release(Path(row["root"]), job_id)
 
-        ident = identity.identity_from_row(
-            row["worker_pid"], row["worker_start"], row["worker_tag"]
-        )
-        worker_alive = bool(
-            row["state"] == "running" and ident is not None and ident.verify()
-        )
+        verdict, ident = self._launch_evidence(row, live=True)
+        if verdict.ok and ident is not None:
+            if ident.verify():
+                worker_alive: bool | str = True
+                identity_verified = True
+            elif (not ident.is_running()) or (identity.start_token(ident.pid) != ident.start_token):
+                worker_alive = False
+                identity_verified = True
+            else:
+                worker_alive = "unknown"
+                identity_verified = False
+        else:
+            worker_alive = "unknown"
+            identity_verified = False
+
+        if verdict.state != receipt.MISSING and not verdict.ok:
+            effective_receipt_state = verdict.state
+        elif row["receipt_state"] is not None:
+            effective_receipt_state = row["receipt_state"]
+        else:
+            effective_receipt_state = verdict.state
+
+        if row["exit_code"] is None:
+            pre_exec_refusal: bool | str = "unknown"
+        elif effective_receipt_state == receipt.OK:
+            pre_exec_refusal = False
+        elif row["exit_code"] == receipt.REFUSED_EXIT and effective_receipt_state == receipt.MISSING:
+            pre_exec_refusal = True
+        else:
+            pre_exec_refusal = "unknown"
+
         return {
             "job_id": row["job_id"],
             "worker": row["worker"],
@@ -688,13 +735,17 @@ class Supervisor:
             "reconciliation": self.store.reconciliation(job_id),
             "history": self.store.history(job_id),
             "worker_alive": worker_alive,
+            "identity_verified": identity_verified,
             "launch_receipt": {
-                "state": row["receipt_state"],
-                "durable": row["receipt_state"] in receipt.CONFIRMED,
-                "proves_identity": row["receipt_state"] == receipt.OK,
+                "state": effective_receipt_state,
+                "durable": effective_receipt_state in receipt.CONFIRMED,
+                "proves_identity": effective_receipt_state == receipt.OK,
                 "proves_execve": False,
-                "refused_pre_exec": row["exit_code"] == receipt.REFUSED_EXIT,
                 "launch_generation": row["launch_generation"],
+            },
+            "execution_evidence": {
+                "exit_code": row["exit_code"],
+                "pre_exec_refusal": pre_exec_refusal,
             },
             "verified": False,
             "state_persisted": True,
