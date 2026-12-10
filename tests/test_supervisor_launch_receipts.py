@@ -1,0 +1,359 @@
+"""Regression tests for P1.6a production launch receipts."""
+import fcntl
+import json
+import os
+from pathlib import Path
+import shutil
+import signal
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+from unittest.mock import patch
+
+import pytest
+
+from switchyard.job_store import JobStore
+from switchyard.reconcile_cli import main as reconcile_cli_main
+from switchyard.supervisor import (
+    ProcessIdentity, Supervisor, SupervisorClient, SupervisorConfig,
+    SupervisorUnavailable, identity, load_config, receipt,
+)
+
+
+def _make_state_dir() -> Path:
+    return Path(tempfile.mkdtemp(prefix="sy-rcpt-", dir="/tmp")).resolve()
+
+
+def _write_config(state_dir: Path, workspace: Path) -> Path:
+    cfg = state_dir / "supervisor.toml"
+    cfg.write_text(
+        "\n".join([
+            "[supervisor]",
+            f"state_dir = {json.dumps(str(state_dir))}",
+            "heartbeat_interval = 0.05",
+            "[workspaces]",
+            f"w1 = {json.dumps(str(workspace))}",
+        ]) + "\n",
+        encoding="utf-8",
+    )
+    return cfg
+
+
+def _start_supervisor_proc(cfg_path: Path, state_dir: Path) -> tuple[subprocess.Popen, SupervisorClient]:
+    repo_src = str(Path(__file__).resolve().parents[1] / "src")
+    env = {**os.environ, "PYTHONPATH": repo_src}
+    log_path = state_dir / "supervisor-test.log"
+    log_file = log_path.open("ab")
+    proc = subprocess.Popen(
+        [sys.executable, "-m", "switchyard.supervisor.server", "run", "--config", str(cfg_path)],
+        stdout=log_file,
+        stderr=log_file,
+        stdin=subprocess.DEVNULL,
+        start_new_session=True,
+        env=env,
+    )
+    log_file.close()
+    client = SupervisorClient(state_dir / "supervisor.sock", state_dir)
+    deadline = time.monotonic() + 10.0
+    while time.monotonic() < deadline:
+        if proc.poll() is not None:
+            raise AssertionError(
+                f"supervisor exited with {proc.returncode}:\n{log_path.read_text(errors='replace')}"
+            )
+        try:
+            client.ping(timeout=0.5)
+            return proc, client
+        except SupervisorUnavailable:
+            time.sleep(0.02)
+    proc.kill()
+    proc.wait(timeout=5)
+    raise AssertionError("supervisor did not become ready")
+
+
+def _stop_proc(proc: subprocess.Popen, client: SupervisorClient) -> None:
+    if proc.poll() is None:
+        try:
+            client.stop(timeout=2.0)
+            proc.wait(timeout=5)
+        except Exception:
+            proc.kill()
+            proc.wait(timeout=5)
+
+
+def test_prepare_launch_persists_tag_and_generation_before_spawn(tmp_path):
+    root = tmp_path / "repo"
+    root.mkdir()
+    (root / ".git").mkdir()
+    state_dir = _make_state_dir()
+    try:
+        cfg = SupervisorConfig(
+            state_dir=state_dir,
+            state_db=state_dir / "dispatch.sqlite3",
+            socket_path=state_dir / "supervisor.sock",
+            workspaces={"w1": root.resolve()},
+        )
+        sup = Supervisor(cfg)
+        try:
+            prep = sup.prepare_launch("job-prep", "agy", "w1", root.resolve(), "run task")
+            assert prep["launch_generation"] == sup.generation
+            assert prep["launch_tag"]
+            assert prep["env"][identity.TAG_ENV] == prep["launch_tag"]
+            assert prep["env"][receipt.GENERATION_ENV] == sup.generation
+            assert "job-prep" in sup._holders(root.resolve())
+
+            row = sup.store.db.execute("SELECT * FROM jobs WHERE job_id=?", ("job-prep",)).fetchone()
+            assert row["state"] == "queued"
+            assert row["launch_tag"] == prep["launch_tag"]
+            assert row["launch_generation"] == sup.generation
+
+            with patch.object(sup.store, "create", side_effect=sqlite3.OperationalError("disk full")):
+                with pytest.raises(sqlite3.OperationalError):
+                    sup.prepare_launch("job-fail", "agy", "w1", root.resolve(), "fail")
+            assert sup.journal_healthy is False
+            assert "job-fail" not in sup._holders(root.resolve())
+        finally:
+            sup.close()
+    finally:
+        shutil.rmtree(state_dir, ignore_errors=True)
+
+
+def test_cross_platform_identity_distinguishes_liveness_from_identity():
+    pid = os.getpid()
+    token = identity.start_token(pid)
+    assert token is not None
+    assert identity.identity_from_row(pid, token, None) is None
+    assert identity.identity_from_row(pid, None, "tag") is None
+    assert identity.identity_from_row(0, token, "tag") is None
+
+    # Live PID with wrong tag fails verify() even though is_running() is True.
+    wrong = ProcessIdentity(pid=pid, start_token=token, tag="nonexistent-tag")
+    assert wrong.is_running() is True
+    assert wrong.verify() is False
+
+
+def test_receipt_write_validate_and_fail_closed_classifications(tmp_path):
+    state_dir = _make_state_dir()
+    try:
+        path = receipt.path_for(state_dir, "job-1")
+        assert receipt.validate(path, job_id="job-1", tag="t1", generation="g1").state == receipt.MISSING
+
+        pid = os.getpid()
+        token = identity.start_token(pid)
+        assert token is not None
+        rec = receipt.write(path, job_id="job-1", pid=pid, start_token=token, tag="t1", generation="g1")
+        assert (path.stat().st_mode & 0o077) == 0
+        assert (receipt.commit_path(path).stat().st_mode & 0o077) == 0
+
+        ok = receipt.validate(path, job_id="job-1", tag="t1", generation="g1", live=True)
+        assert ok.ok and ok.confirmed
+        assert receipt.matches(ok, pid=pid, start_token=token, tag="t1")
+
+        # Mismatched expectations fail closed.
+        assert receipt.validate(path, job_id="job-1", tag="wrong", generation="g1").state == receipt.MISMATCHED
+        assert receipt.validate(path, job_id="job-1", tag="t1", generation="wrong").state == receipt.MISMATCHED
+        assert receipt.validate(path, job_id="other", tag="t1", generation="g1").state == receipt.MISMATCHED
+
+        # Stale PID detection when start_token differs.
+        with patch.object(identity, "start_token", return_value="different-start-token"):
+            stale = receipt.validate(path, job_id="job-1", tag="t1", generation="g1", live=True)
+            assert stale.state == receipt.STALE and stale.confirmed
+
+        # Unconfirmed when commit digest is missing or altered.
+        commit = receipt.commit_path(path)
+        saved_commit = commit.read_bytes()
+        commit.write_bytes(b"deadbeef\n")
+        assert receipt.validate(path, job_id="job-1", tag="t1", generation="g1").state == receipt.UNCONFIRMED
+        commit.unlink()
+        assert receipt.validate(path, job_id="job-1", tag="t1", generation="g1").state == receipt.UNCONFIRMED
+        commit.write_bytes(saved_commit)
+
+        # Corrupt / symlinked receipt fails closed.
+        path.write_text("{not json")
+        assert receipt.validate(path, job_id="job-1", tag="t1", generation="g1").state == receipt.CORRUPT
+        path.unlink()
+        target = tmp_path / "outside.json"
+        target.write_text(rec.to_json())
+        path.symlink_to(target)
+        assert receipt.validate(path, job_id="job-1", tag="t1", generation="g1").state == receipt.CORRUPT
+    finally:
+        shutil.rmtree(state_dir, ignore_errors=True)
+
+
+def test_receipt_publication_fault_injection_and_locking(tmp_path):
+    state_dir = _make_state_dir()
+    try:
+        path = receipt.path_for(state_dir, "job-fault")
+        pid = os.getpid()
+        token = identity.start_token(pid)
+        assert token is not None
+
+        # Directory fsync failure removes the visible receipt before raising.
+        with patch("switchyard.supervisor.receipt._fsync_dir", side_effect=OSError("fsync fault")):
+            with pytest.raises(OSError, match="fsync fault"):
+                receipt.write(path, job_id="job-fault", pid=pid, start_token=token, tag="t", generation="g")
+        assert not path.exists()
+        assert not receipt.commit_path(path).exists()
+
+        # Confirmation failure also removes both files.
+        with patch("switchyard.supervisor.receipt._confirm", side_effect=OSError("confirm fault")):
+            with pytest.raises(OSError, match="confirm fault"):
+                receipt.write(path, job_id="job-fault", pid=pid, start_token=token, tag="t", generation="g")
+        assert not path.exists()
+        assert not receipt.commit_path(path).exists()
+
+        # Contended publish lock causes reader to report UNCONFIRMED instead of blocking forever.
+        path.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+        lock_fd = os.open(path.parent / receipt.LOCK_NAME, os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            verdict = receipt.validate(path, job_id="job-fault", tag="t", generation="g")
+            assert verdict.state == receipt.UNCONFIRMED
+        finally:
+            os.close(lock_fd)
+    finally:
+        shutil.rmtree(state_dir, ignore_errors=True)
+
+
+def test_real_launcher_execve_and_crash_recovery(tmp_path):
+    root = tmp_path / "repo"
+    root.mkdir()
+    (root / ".git").mkdir()
+    state_dir = _make_state_dir()
+    marker = tmp_path / "worker.started"
+    repo_src = str(Path(__file__).resolve().parents[1] / "src")
+    try:
+        cfg_path = _write_config(state_dir, root)
+        sup = Supervisor(load_config(cfg_path))
+        prep = sup.prepare_launch("job-real", "agy", "w1", root.resolve(), "real")
+        sup.close()
+
+        worker_code = (
+            "import os, pathlib, time\n"
+            f"pathlib.Path({str(marker)!r}).write_text(str(os.getpid()))\n"
+            "time.sleep(15)\n"
+        )
+        env = {**os.environ, "PYTHONPATH": repo_src, **prep["env"]}
+        child = subprocess.Popen(
+            [*receipt.launcher_argv(), sys.executable, "-c", worker_code],
+            cwd=str(root),
+            env=env,
+            start_new_session=True,
+        )
+        try:
+            deadline = time.monotonic() + 10.0
+            while not marker.exists() or not marker.read_text():
+                assert child.poll() is None
+                assert time.monotonic() < deadline
+                time.sleep(0.02)
+            assert int(marker.read_text()) == child.pid
+
+            # Restart Supervisor: receipt + live process identity corroborate,
+            # job transitions to unknown (no auto-replay/spawning), quarantine preserved.
+            proc, client = _start_supervisor_proc(cfg_path, state_dir)
+            try:
+                res = client.result("job-real")
+                assert res["state"] == "unknown"
+                assert res["quarantined"] is True
+                assert res["verified"] is False
+                assert res["launch_receipt"]["state"] == receipt.OK
+                assert res["launch_receipt"]["durable"] is True
+                assert res["launch_receipt"]["proves_identity"] is True
+                assert res["launch_receipt"]["proves_execve"] is False
+                assert res["launch_receipt"]["launch_generation"] == prep["launch_generation"]
+            finally:
+                _stop_proc(proc, client)
+        finally:
+            try:
+                os.killpg(child.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            child.wait(timeout=5)
+
+        # Missing env fails pre-exec with REFUSED_EXIT (78) without running worker.
+        refused = subprocess.run(
+            [*receipt.launcher_argv(), sys.executable, "-c", "raise SystemExit(0)"],
+            env={**os.environ, "PYTHONPATH": repo_src},
+            capture_output=True,
+            text=True,
+        )
+        assert refused.returncode == receipt.REFUSED_EXIT
+    finally:
+        shutil.rmtree(state_dir, ignore_errors=True)
+
+
+def test_backward_compatible_migration_and_p0_reconciliation(tmp_path, capsys):
+    root = tmp_path / "repo"
+    root.mkdir()
+    (root / ".git").mkdir()
+    state_dir = _make_state_dir()
+    db_path = state_dir / "dispatch.sqlite3"
+    try:
+        # Seed a legacy P0 schema database without launch_tag/launch_generation/receipt columns.
+        conn = sqlite3.connect(db_path)
+        conn.executescript("""
+            CREATE TABLE jobs (
+                job_id TEXT PRIMARY KEY, worker TEXT NOT NULL,
+                workspace TEXT NOT NULL, root TEXT NOT NULL,
+                prompt TEXT NOT NULL, state TEXT NOT NULL,
+                output TEXT NOT NULL DEFAULT '', truncated INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+                forgotten INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE transitions (
+                seq INTEGER PRIMARY KEY, job_id TEXT NOT NULL,
+                state TEXT NOT NULL, timestamp TEXT NOT NULL, reason TEXT NOT NULL
+            );
+        """)
+        conn.execute(
+            "INSERT INTO jobs (job_id,worker,workspace,root,prompt,state,created_at,updated_at)"
+            " VALUES ('legacy-q','agy','w1',?,'p','queued','2026-01-01','2026-01-01')",
+            (str(root.resolve()),),
+        )
+        conn.execute(
+            "INSERT INTO jobs (job_id,worker,workspace,root,prompt,state,output,created_at,updated_at)"
+            " VALUES ('legacy-ok','agy','w1',?,'p','succeeded','done','2026-01-01','2026-01-01')",
+            (str(root.resolve()),),
+        )
+        conn.commit()
+        conn.close()
+        os.chmod(db_path, 0o600)
+
+        cfg_path = _write_config(state_dir, root)
+        proc, client = _start_supervisor_proc(cfg_path, state_dir)
+        try:
+            q_res = client.result("legacy-q")
+            assert q_res["state"] == "unknown"
+            assert q_res["quarantined"] is True
+            assert q_res["launch_receipt"]["state"] == receipt.MISMATCHED
+            assert q_res["launch_receipt"]["proves_identity"] is False
+            assert q_res["launch_receipt"]["proves_execve"] is False
+
+            # Even a legacy exit_code=0 succeeded job never claims proves_execve=True or verified=True.
+            ok_res = client.result("legacy-ok")
+            assert ok_res["state"] == "succeeded"
+            assert ok_res["launch_receipt"]["proves_execve"] is False
+            assert ok_res["verified"] is False
+        finally:
+            _stop_proc(proc, client)
+
+        # Operator reconciles legacy-q via P0 CLI.
+        rc = reconcile_cli_main([
+            "--state-db", str(db_path),
+            "reconcile", "--job-id", "legacy-q",
+            "--decision", "confirmed_stopped",
+            "--evidence", "ps clean", "--reason", "legacy job reconciled",
+            "--confirm-worker-stopped",
+        ])
+        assert rc == 0
+        capsys.readouterr()
+
+        proc2, client2 = _start_supervisor_proc(cfg_path, state_dir)
+        try:
+            assert client2.result("legacy-q")["state"] == "reconciled"
+            assert client2.result("legacy-q")["quarantined"] is False
+        finally:
+            _stop_proc(proc2, client2)
+    finally:
+        shutil.rmtree(state_dir, ignore_errors=True)
