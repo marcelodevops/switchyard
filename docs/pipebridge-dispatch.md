@@ -44,9 +44,35 @@ session before expecting dispatch. This PR does not edit global configuration.
    independent review; successful worker execution is not verified task completion.
 4. `dispatch_jobs()` lists recoverable job IDs, states and timestamps, including
    jobs whose submit response was lost.
-5. `dispatch_result(job_id, forget=true)` hides a succeeded/failed result from
-   normal polling and frees capacity, but retains its journal evidence. Active
-   and unresolved jobs cannot be forgotten.
+5. `dispatch_result(job_id, forget=true)` hides a succeeded/failed/reconciled
+   result from normal polling and frees capacity, but retains its journal
+   evidence. Active and unresolved (`unknown`, `interrupted`, `orphaned`) jobs
+   cannot be forgotten.
+6. Operator reconciliation is **not** exposed on the MCP tool surface. To
+   reconcile an `unknown`, `interrupted`, or `orphaned` job, stop the dispatch
+   server and run the separate local administrative CLI:
+
+   ```sh
+   switchyard-reconcile --state-db /absolute/private/path/jobs.sqlite3 reconcile \
+     --job-id <id> --decision confirmed_stopped \
+     --evidence "ps confirmed worker and descendants exited; git status clean" \
+     --reason "operator verified worker stopped" \
+     --confirm-worker-stopped
+   ```
+
+   Allowed decisions are `confirmed_stopped`, `abandoned`, and
+   `completed_externally`. Non-empty documented `--evidence`, `--reason`, and
+   explicit `--confirm-worker-stopped` attestation are required regardless of
+   decision. The workspace quarantine is released only after the SQLite
+   reconciliation transaction commits. Reconciliation never retries execution and
+   does not mark task completion as independently verified (`verified` remains
+   `false`).
+
+   **Trust boundary:** Removing reconciliation from MCP prevents MCP callers
+   from self-clearing quarantined workspaces. The administrative CLI relies on
+   local OS user-level file permissions (`0600` DB/lock files, `0700` state
+   directory) and does not trust caller-supplied role strings. Processes running
+   under the same OS user account share access to local user files.
 
 Only startup-approved aliases can select a directory. Symlink aliases resolve
 to the same busy key. Simultaneous requests to that worktree are rejected.
@@ -87,10 +113,23 @@ Their workers may still be executing, may have exited, or may never have
 started. An interrupted invocation is also unresolved because descendant
 cleanup is not guaranteed. Both quarantine the original canonical worktree,
 even if its configured alias changes. No job is replayed automatically.
-Confirmed orphan detection, heartbeats, and explicit operator reconciliation
-are subsequent increments. Until reconciliation exists, unresolved worktrees
-remain blocked; do not delete the database or switch databases to bypass
-this safeguard. Inspect the processes, workspace and Git evidence first.
+Confirmed orphan detection and heartbeats remain subsequent increments.
+For `unknown`, `interrupted`, and `orphaned` jobs, use `switchyard-reconcile`
+only after stopping the dispatch server, inspecting local processes, workspace
+files, and Git state, and recording concrete evidence with
+`--confirm-worker-stopped`. Do not delete the database or switch databases to
+bypass quarantine. Reconciliation is rejected for active (`queued`/`running`)
+jobs, already-reconciled jobs, terminal (`succeeded`/`failed`) jobs, missing/empty
+evidence, missing attestation, or when `journal_healthy` is `false`. Original
+job assignments, transition history, and worker reports are preserved in the
+journal.
+
+**Lock migration safety:** `JobStore` acquires an exclusive `flock` on a
+`0600` sidecar lockfile (`<db>.lock`) to avoid macOS SQLite lock conflicts, and
+probes the database file itself before opening SQLite so it fails closed if a
+legacy PR #3 server still holds the obsolete database-file lock. Mixed-version
+execution with PR #3 is unsupported; do not deploy PR #3 independently with the
+obsolete database-file lock.
 
 The file persists prompts and bounded worker reports, including forgotten
 records. Keep it out of Git, shared folders, and logs; do not send secrets
