@@ -99,7 +99,7 @@ def test_incremental_output_retrieval_and_utf8_chunk_boundaries(tmp_path):
     assert res.truncated is False
     assert (store.log_path("job-utf8").stat().st_mode & 0o077) == 0
 
-    for limit in (7, 3, 1):
+    for limit in (7, 4):
         offset = 0
         pieces: list[str] = []
         while True:
@@ -334,7 +334,6 @@ def test_simulated_disk_failure_degrades_conservatively(tmp_path):
             assert row["state"] == "unknown"
 
             # Read-side disk failure must not report false worker success either.
-            sup.store.transition("job-fake", "unknown", "", False, "reset") if False else None
             with patch.object(sup.output_store, "read", side_effect=OutputStorageError("I/O error")):
                 with pytest.raises(ProtocolError) as excinfo:
                     sup._result({"job_id": "job-disk", "offset": 0, "limit": 16, "forget": False})
@@ -343,3 +342,98 @@ def test_simulated_disk_failure_degrades_conservatively(tmp_path):
             sup.close()
     finally:
         shutil.rmtree(state_dir, ignore_errors=True)
+
+
+def test_live_utf8_split_across_incremental_appends_and_finalized_eof(tmp_path):
+    store = OutputStore(tmp_path / "logs", max_job_bytes=4096, default_read_bytes=64, max_read_bytes=256)
+    emoji = "🚀".encode("utf-8")  # 4 bytes: \xf0\x9f\x9a\x80
+
+    # Append prefix + first byte of 🚀 while job is still live.
+    store.append("job-live", b"ok " + emoji[:1])
+    c1 = store.read("job-live", offset=0, limit=64, finalized=False)
+    assert c1.text == "ok "
+    assert c1.next_offset == 3
+    assert c1.has_more is True
+
+    # Reading at the held-back offset while still live returns empty without corrupting.
+    c_wait = store.read("job-live", offset=3, limit=64, finalized=False)
+    assert c_wait.text == ""
+    assert c_wait.next_offset == 3
+    assert c_wait.has_more is True
+
+    # Append remaining 3 bytes of 🚀 + suffix; next read decodes cleanly.
+    store.append("job-live", emoji[1:] + b" done")
+    c2 = store.read("job-live", offset=3, limit=64, finalized=False)
+    assert c2.text == "🚀 done"
+    assert c2.next_offset == 12
+    assert c2.has_more is False
+    assert "\ufffd" not in c2.text
+
+    # Finalized output at true EOF flushes genuinely incomplete trailing bytes.
+    store.append("job-broken", b"end:" + emoji[:2])
+    live_end = store.read("job-broken", offset=0, limit=64, finalized=False)
+    assert live_end.text == "end:"
+    assert live_end.next_offset == 4
+
+    store.finalize("job-broken")
+    final_end = store.read("job-broken", offset=4, limit=64)
+    assert final_end.text == "\ufffd"
+    assert final_end.next_offset == 6
+    assert final_end.has_more is False
+
+
+def test_exact_max_job_bytes_is_not_truncated_until_data_discarded(tmp_path):
+    store = OutputStore(tmp_path / "logs", max_job_bytes=32, default_read_bytes=64, max_read_bytes=128)
+    exact = "a" * 32
+    r1 = store.append("job-exact", exact)
+    assert r1.written_bytes == 32
+    assert r1.total_bytes == 32
+    assert r1.truncated is False
+    assert r1.dropped_bytes == 0
+
+    c1 = store.read("job-exact", offset=0, limit=64)
+    assert c1.text == exact
+    assert c1.truncated is False
+    assert c1.dropped_bytes == 0
+
+    # Discarding even 1 byte marks truncation explicitly.
+    r2 = store.append("job-exact", "!")
+    assert r2.written_bytes == 0
+    assert r2.truncated is True
+    assert r2.dropped_bytes == 1
+    c2 = store.read("job-exact", offset=0, limit=64)
+    assert c2.truncated is True
+    assert c2.dropped_bytes == 1
+
+
+def test_read_limit_is_strictly_enforced_for_small_limits(tmp_path):
+    store = OutputStore(tmp_path / "logs", max_job_bytes=1024, default_read_bytes=32, max_read_bytes=64)
+    store.append("job-ascii", "abc")
+    assert store.read("job-ascii", offset=0, limit=1).text == "a"
+    assert store.read("job-ascii", offset=1, limit=1).text == "b"
+    assert store.read("job-ascii", offset=2, limit=1).text == "c"
+
+    store.append("job-emoji", "🚀")
+    for small_limit in (1, 2, 3):
+        with pytest.raises(OutputValidationError, match="smaller than the next UTF-8 character"):
+            store.read("job-emoji", offset=0, limit=small_limit)
+    chunk = store.read("job-emoji", offset=0, limit=4)
+    assert chunk.text == "🚀"
+    assert chunk.next_offset == 4
+
+
+def test_crash_between_truncation_meta_and_log_write_preserves_truncation(tmp_path):
+    logs = tmp_path / "logs"
+    store = OutputStore(logs, max_job_bytes=16, default_read_bytes=64, max_read_bytes=128)
+    store.append("job-crash", "head:")
+
+    with patch("os.write", side_effect=OSError(errno.EIO, "simulated crash after meta")):
+        with pytest.raises(OutputStorageError):
+            store.append("job-crash", "0123456789abcdef-overflow")
+
+    # Even though log write crashed, truncation metadata was committed first.
+    reopened = OutputStore(logs, max_job_bytes=16, default_read_bytes=64, max_read_bytes=128)
+    chunk = reopened.read("job-crash", offset=0, limit=64)
+    assert chunk.text == "head:"
+    assert chunk.truncated is True
+    assert chunk.dropped_bytes > 0
