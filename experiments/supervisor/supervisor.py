@@ -32,7 +32,7 @@ import time
 import tomllib
 import uuid
 
-from . import identity
+from . import identity, receipt
 from .journal import Journal, JournalError, Heartbeat, TERMINAL, UNRESOLVED
 from .protocol import (
     MAX_PROMPT_BYTES, ProtocolError, decode_request, encode_error, encode_ok,
@@ -46,6 +46,10 @@ MAX_CHUNK = 65_536
 MAX_WAIT = 30.0
 #: Upper bound for reaping a child that has already been signalled.
 TERMINATION_WAIT = 5.0
+#: Upper bound for the child to publish its launch receipt.  The receipt is
+#: written by a fresh Python process, so this covers interpreter start-up plus a
+#: loaded machine, not slow work.
+RECEIPT_WAIT = 5.0
 SOCKET_PATH_LIMIT = 100  # macOS sun_path is 104 bytes including NUL
 
 
@@ -270,13 +274,21 @@ class Supervisor:
         """Never replay.  Adopt only what identity verification proves.
 
         Rules:
+        * every row is judged against the launch tag and the *original* launch
+          generation persisted with the queued job before the spawn.  A row
+          that has no such expectations (a journal from before P1.4b) or whose
+          receipt disagrees with them is unverifiable: ``unknown``, even if the
+          referenced process is genuinely alive.
         * ``queued`` at startup: the crash may have happened between journal
           create and launch, or after launch but before the identity commit.
-          Both are indistinguishable, so the job becomes ``unknown``.
-        * ``running`` with a verified identity: the same worker is still alive
-          -> adopt (keep monitoring, keep the workspace quarantined).
-        * ``running`` without verification: ``unknown``, workspace quarantined,
-          output preserved.  No new worker is started.
+          Only a receipt that agrees with those expectations, whose writer
+          confirmed it is on disk, and still matches the live process separates
+          them; otherwise the job becomes ``unknown``.
+        * ``running`` with a verified identity and a corroborating receipt: the
+          same worker is still alive -> adopt (keep monitoring, keep the
+          workspace quarantined).
+        * ``running`` without that corroboration: ``unknown``, workspace
+          quarantined, output preserved.  No new worker is started.
         * ``unknown``/``interrupted``/``orphaned`` from an earlier generation:
           already unresolved, so only the reservation is rebuilt.  Quarantine
           must survive every restart, not just the first one after the crash
@@ -298,19 +310,18 @@ class Supervisor:
                 # only an operator reconciliation releases the reservation.
                 continue
             if state == "queued":
-                self._recover_transition(
-                    job_id, "unknown",
-                    "supervisor stopped before worker identity was recorded;"
-                    " launch state ambiguous, not replayed",
-                )
+                self._recover_queued(row)
                 continue
-            ident = identity.identity_from_row(
-                row["worker_pid"], row["worker_start"], row["worker_tag"]
+            verdict, ident = self._launch_evidence(row)
+            verified = ident is not None and ident.verify()
+            corroborated = verified and receipt.matches(
+                verdict, pid=ident.pid, start_token=ident.start_token, tag=ident.tag
             )
-            if ident is not None and ident.verify():
+            if corroborated:
                 if not self._recover_transition(
                     job_id, "running",
-                    "adopted after supervisor restart; worker identity verified",
+                    "adopted after supervisor restart; worker identity verified and"
+                    " launch receipt matched",
                     generation=self.generation,
                 ):
                     continue  # unrecorded adoption: keep the quarantine, do nothing
@@ -321,11 +332,120 @@ class Supervisor:
                     self._adopt(job_id, root, ident, deadline_at)
                 ))
             else:
+                problems = []
+                if not verified:
+                    problems.append("worker identity unverified")
+                if not verdict.ok:
+                    problems.append(
+                        f"launch receipt rejected ({verdict.state}): {verdict.detail}"
+                    )
+                elif verified:
+                    problems.append(
+                        "launch receipt does not describe the running process"
+                    )
                 self._recover_transition(
                     job_id, "unknown",
-                    "worker identity unverified after restart;"
-                    " outcome unknown, not replayed",
+                    "; ".join(problems)
+                    + "; outcome unknown, not replayed, workspace quarantined",
+                    receipt_state=verdict.state,
+                    receipt=verdict.receipt.to_json() if verdict.receipt else None,
                 )
+
+    def _recover_queued(self, row) -> None:
+        """Resolve a launch that never committed its identity, using the receipt.
+
+        The receipt is written by the child before the worker task runs, so it
+        is the only durable evidence that separates "the worker is running but
+        the supervisor died before committing its identity" (adopt it) from
+        "the launch was never recorded" (unresolved).  It only counts when the
+        writer confirmed that the file reached the disk, and when it agrees with
+        the launch tag and launch generation this job was created with, so a
+        receipt can never authenticate itself.
+        """
+        job_id = row["job_id"]
+        root = Path(row["root"])
+        # Judged against the tag and generation persisted *before* the spawn, so
+        # a receipt cannot authenticate itself.
+        verdict, _ = self._launch_evidence(row)
+        recorded = verdict.receipt
+        evidence = recorded.to_json() if recorded is not None else None
+        if verdict.ok:
+            ident = identity.ProcessIdentity(
+                recorded.pid, recorded.start_token, recorded.tag
+            )
+            if ident.verify():
+                if not self._recover_transition(
+                    job_id, "running",
+                    "adopted after supervisor restart; launch receipt verified the"
+                    " identity recorded before the worker task ran",
+                    generation=self.generation, pgid=ident.pid,
+                    worker_pid=ident.pid, worker_start=ident.start_token,
+                    worker_tag=ident.tag, receipt_state=receipt.OK,
+                    receipt=evidence,
+                ):
+                    return
+                deadline_at = row["deadline_at"] or (
+                    time.time() + self.config.default_timeout
+                )
+                self._track(job_id, asyncio.create_task(
+                    self._adopt(job_id, root, ident, deadline_at)
+                ))
+                return
+            self._recover_transition(
+                job_id, "unknown",
+                "launch receipt verified, but the recorded process is no longer"
+                " running; exit status unknowable, not replayed",
+                receipt_state=receipt.OK, receipt=evidence,
+            )
+            return
+        self._recover_transition(
+            job_id, "unknown",
+            f"launch receipt rejected ({verdict.state}): {verdict.detail};"
+            " launch state ambiguous, not replayed, workspace quarantined",
+            receipt_state=verdict.state, receipt=evidence,
+        )
+
+    def _receipt_verdict(self, job_id: str, *, tag: str | None = None,
+                         generation: str | None = None):
+        """Classify this job's receipt, including pid-reuse detection."""
+        try:
+            path = receipt.path_for(self.config.state_dir, job_id)
+        except ValueError as exc:
+            return receipt.Verdict(receipt.MISMATCHED, str(exc))
+        return receipt.validate(
+            path, job_id=job_id, tag=tag, generation=generation, live=True
+        )
+
+    def _launch_evidence(
+        self, row
+    ) -> tuple[receipt.Verdict, identity.ProcessIdentity | None]:
+        """The receipt verdict and the recorded identity, judged against the journal.
+
+        The launch tag and the original launch generation are the authority,
+        because they were persisted before the spawn.  A record that has no
+        such expectations (a journal written before P1.4b) cannot be compared to
+        anything, and one whose recorded worker tag contradicts the launch it
+        ordered is self-contradictory: both are refused rather than adopted,
+        even when the referenced process is genuinely alive.
+        """
+        tag, generation = row["launch_tag"], row["launch_generation"]
+        if not tag or not generation:
+            return receipt.Verdict(
+                receipt.MISMATCHED,
+                "this record predates a persisted launch identity (launch tag and"
+                " launch generation), so its launch cannot be verified",
+            ), None
+        verdict = self._receipt_verdict(row["job_id"], tag=tag, generation=generation)
+        ident = identity.identity_from_row(
+            row["worker_pid"], row["worker_start"], row["worker_tag"]
+        )
+        if ident is not None and ident.tag != tag:
+            return receipt.Verdict(
+                receipt.MISMATCHED,
+                "the recorded worker tag differs from the launch tag this job"
+                " ordered",
+            ), None
+        return verdict, ident
 
     def _recover_transition(self, job_id, state, reason, **extra) -> bool:
         """Persist a recovery transition; False when the journal cannot record it.
@@ -477,33 +597,71 @@ class Supervisor:
         log_path = self.log_dir / f"{job_id}.log"
         deadline_at = time.time() + spec.timeout
         argv = build_argv(spec, prompt)
+        # The launch identity is decided *before* the row exists, so the queued
+        # job and the expectations it will be held to are one transaction.  The
+        # original launch generation is kept separate from the current one: it
+        # must survive any number of restarts, while ``self.generation`` changes
+        # at every start.
+        tag = secrets.token_hex(16)
+        launch_generation = self.generation
         try:
             self.journal.create(
                 job_id=job_id, worker=worker, workspace=workspace, root=root,
                 prompt=prompt, argv=argv, log_path=log_path,
                 deadline_at=deadline_at, generation=self.generation,
+                launch_tag=tag, launch_generation=launch_generation,
             )
         except sqlite3.Error as exc:
             self.journal_healthy = False
             raise ProtocolError("journal_unavailable", f"journal write failed: {exc}") from exc
         self._reserve(root, job_id)
-        tag = secrets.token_hex(16)
-        environment = {**os.environ, identity.TAG_ENV: tag, "SWITCHYARD_JOB_ID": job_id}
         try:
-            process = await spawn(argv, root=root, log_path=log_path, env=environment)
+            receipt_path = receipt.path_for(self.config.state_dir, job_id)
+        except ValueError as exc:  # pragma: no cover - job ids are uuid4 hex
+            raise ProtocolError("internal", str(exc)) from exc
+        # A job id is never reused, so a leftover file at this path is not ours.
+        receipt_path.unlink(missing_ok=True)
+        environment = {
+            **os.environ,
+            identity.TAG_ENV: tag,
+            "SWITCHYARD_JOB_ID": job_id,
+            receipt.PATH_ENV: str(receipt_path),
+            receipt.GENERATION_ENV: launch_generation,
+        }
+        try:
+            # The launcher records a durable receipt and only then execs the
+            # worker argv, so the launch is evidence before the worker task runs.
+            process = await spawn(
+                [*receipt.launcher_argv(), *argv],
+                root=root, log_path=log_path, env=environment,
+            )
         except (OSError, ValueError) as exc:
             self._finish(job_id, root, "failed", reason=f"worker failed to start: {exc}")
             raise ProtocolError("spawn_failed", f"worker could not be started: {exc}") from exc
+        # The receipt must exist before the supervisor claims the launch is
+        # running; otherwise the crash window is simply moved, not closed.
+        verdict = await self._await_receipt(
+            receipt_path, job_id=job_id, tag=tag, generation=launch_generation
+        )
+        if not verdict.ok:
+            await self._abandon_launch(job_id, root, process, tag, verdict=verdict)
         ident = identity.capture(process.pid, tag)
-        if ident is None:
-            # Without a complete identity the launch cannot be verified, so we
-            # must never signal the process group without verification.  Report
+        if ident is None or not receipt.matches(
+            verdict, pid=ident.pid, start_token=ident.start_token, tag=ident.tag
+        ):
+            # Without a complete, receipt-backed identity the launch cannot be
+            # verified, so we must never signal the process group.  Report
             # uncertainty and keep the workspace quarantined.
+            detail = (
+                "missing launch tag or start token" if ident is None
+                else "the running process is not the process the receipt recorded"
+            )
             self._finish(
                 job_id, root, "unknown",
-                reason="worker identity incomplete (missing launch tag or start"
-                       " token); termination unverified, launch not adopted and"
-                       " not replayed",
+                reason=f"worker identity incomplete ({detail}); termination unverified,"
+                       " launch not adopted and not replayed",
+                receipt_state=(receipt.OK if ident is None else receipt.MISMATCHED),
+                receipt_record=verdict.receipt.to_json() if verdict.receipt else None,
             )
             raise ProtocolError(
                 "identity_unverified",
@@ -512,10 +670,12 @@ class Supervisor:
             )
         try:
             self.journal.transition(
-                job_id, "running", pgid=process.pid, worker_pid=process.pid,
+                job_id, "running", pgid=ident.pid, worker_pid=ident.pid,
                 worker_start=ident.start_token,
-                worker_tag=tag, generation=self.generation,
-                reason="launched in a new session; supervisor monitoring",
+                worker_tag=ident.tag, generation=self.generation,
+                receipt_state=receipt.OK, receipt=verdict.receipt.to_json(),
+                reason="launched in a new session; launch receipt recorded before"
+                       " the worker task ran; supervisor monitoring",
             )
         except sqlite3.Error as exc:
             # Never advertise a running job that the journal does not contain.
@@ -545,6 +705,62 @@ class Supervisor:
             await asyncio.wait_for(process.wait(), timeout=TERMINATION_WAIT)
         except Exception:
             pass
+
+    async def _await_receipt(self, path: Path, *, job_id: str, tag: str,
+                            generation: str):
+        """Wait a bounded time for the child's *confirmed* receipt.
+
+        The receipt is renamed into place atomically, so a partially written
+        file never becomes visible; visibility alone is not durability, though.
+        A receipt whose writer has not yet confirmed that its directory entry
+        reached the disk is not an answer either - it may still be revoked - so
+        both ``missing`` and ``unconfirmed`` are retried until the deadline.  It
+        is compared against the tag and launch generation persisted before the
+        spawn.
+        """
+        deadline = time.monotonic() + RECEIPT_WAIT
+        while True:
+            verdict = receipt.validate(
+                path, job_id=job_id, tag=tag, generation=generation
+            )
+            transient = verdict.state in (receipt.MISSING, receipt.UNCONFIRMED)
+            if not transient or time.monotonic() >= deadline:
+                return verdict
+            await asyncio.sleep(0.005)
+
+    async def _abandon_launch(self, job_id: str, root: Path, process, tag: str,
+                              *, verdict) -> None:
+        """Refuse a launch whose receipt is unusable, without watching it blindly.
+
+        The launch is never adopted and never replayed.  The group is signalled
+        only if the *live* process still proves it is ours (pid + start token +
+        launch tag); otherwise it is left alone, because a signal without
+        verified identity could hit an unrelated process.
+        """
+        ident = identity.capture(process.pid, tag)
+        if ident is not None and ident.verify():
+            gone = await asyncio.to_thread(
+                terminate_group, process.pid, verify=ident.verify, reap=process.poll
+            )
+            if gone:
+                await self._reap(process)
+                status = "the launched group was terminated after a verified identity check"
+            else:
+                status = "termination of the launched group could not be established"
+        elif process.poll() is not None:
+            await self._reap(process)
+            status = f"the launched process had already exited with code {process.returncode}"
+        else:
+            status = "the launched process could not be verified, so no signal was sent"
+        reason = (
+            f"launch receipt rejected ({verdict.state}): {verdict.detail};"
+            f" {status}; launch not adopted, not replayed, workspace quarantined"
+        )
+        self._finish(
+            job_id, root, "unknown", reason=reason, receipt_state=verdict.state,
+            receipt_record=verdict.receipt.to_json() if verdict.receipt else None,
+        )
+        raise ProtocolError("launch_unverified", reason)
 
     async def _monitor(self, job_id: str, root: Path, process, ident, deadline_at: float) -> None:
         timed_out = False
@@ -596,9 +812,13 @@ class Supervisor:
         )
 
     def _finish(self, job_id: str, root: Path, state: str, *, exit_code=None,
-                reason: str = "") -> None:
+                reason: str = "", receipt_state: str | None = None,
+                receipt_record: str | None = None) -> None:
         try:
-            self.journal.transition(job_id, state, reason=reason, exit_code=exit_code)
+            self.journal.transition(
+                job_id, state, reason=reason, exit_code=exit_code,
+                receipt_state=receipt_state, receipt=receipt_record,
+            )
         except sqlite3.Error:
             # Never advertise a state or release a workspace without a commit.
             self.journal_healthy = False
@@ -683,11 +903,30 @@ class Supervisor:
                 "pid": row["worker_pid"], "start_token": row["worker_start"],
             } if row["worker_pid"] else None,
             "verified": False,
+            # The durable launch receipt: the only record written *before* the
+            # worker task ran.  ``durable`` is the writer's confirmation that the
+            # receipt reached the disk - a merely visible file is not durable and
+            # is never reported as such.  Even a durable receipt proves launch
+            # identity only: it is written before execve, so the worker command
+            # having executed is observable only as the child's exit status (the
+            # launcher exits 78 instead of exec'ing when it cannot record one).
+            "launch_receipt": {
+                "state": row["receipt_state"],
+                "durable": row["receipt_state"] in receipt.CONFIRMED,
+                "proves_identity": row["receipt_state"] == receipt.OK,
+                "worker_executed": (
+                    None if row["exit_code"] is None
+                    else row["exit_code"] != receipt.REFUSED_EXIT
+                ),
+            },
             # False when this job's latest transition failed to persist:
             # effective state is reported as "unknown" alongside last_durable_state.
             "state_persisted": state_persisted,
             "journal_healthy": self.journal_healthy,
             "supervisor_generation": row["generation"],
+            # The generation that ordered this launch: written with the queued
+            # row and never rewritten, so it keeps identifying the launch.
+            "launch_generation": row["launch_generation"],
             "current_generation": self.generation,
             "history": self.journal.history(row["job_id"]),
         }

@@ -53,6 +53,10 @@ CREATE TABLE IF NOT EXISTS jobs (
     worker_pid INTEGER,
     worker_start TEXT,
     worker_tag TEXT,
+    receipt TEXT,
+    receipt_state TEXT,
+    launch_tag TEXT,
+    launch_generation TEXT,
     deadline_at REAL,
     generation TEXT NOT NULL,
     acknowledged INTEGER NOT NULL DEFAULT 0,
@@ -85,6 +89,18 @@ CREATE TABLE IF NOT EXISTS reconciliations (
     reconciled_at TEXT NOT NULL
 );
 """
+
+
+#: Columns added after the first prototype journals existed.  ``CREATE TABLE IF
+#: NOT EXISTS`` does not widen an existing table, so they are added explicitly.
+#: ``launch_tag``/``launch_generation`` are the *expectations* the supervisor
+#: persisted before spawning.  Rows from older journals migrate with NULL here,
+#: which is precisely "insufficient identity evidence": they are quarantined
+#: rather than adopted.
+MIGRATIONS = (
+    ("receipt", "TEXT"), ("receipt_state", "TEXT"),
+    ("launch_tag", "TEXT"), ("launch_generation", "TEXT"),
+)
 
 
 def utc_now() -> str:
@@ -136,9 +152,19 @@ class Journal:
             self.db.execute("PRAGMA journal_mode=WAL")
             self.db.execute("PRAGMA synchronous=FULL")
             self.db.executescript(SCHEMA)
+            self._migrate()
         except BaseException:
             self._lock.close()
             raise
+
+    def _migrate(self) -> None:
+        present = {row["name"] for row in self.db.execute("PRAGMA table_info(jobs)")}
+        with self.db:
+            for name, declaration in MIGRATIONS:
+                if name not in present:
+                    self.db.execute(
+                        f"ALTER TABLE jobs ADD COLUMN {name} {declaration}"
+                    )
 
     # -- lifecycle ---------------------------------------------------------
     def close(self) -> None:
@@ -171,17 +197,35 @@ class Journal:
 
     # -- jobs --------------------------------------------------------------
     def create(self, *, job_id, worker, workspace, root, prompt, argv,
-               log_path, deadline_at, generation) -> None:
+               log_path, deadline_at, generation, launch_tag,
+               launch_generation) -> None:
+        """Persist the job *and* the launch it will be given, in one transaction.
+
+        ``launch_tag``/``launch_generation`` are generated before the spawn and
+        written here, so every launch has an authority that predates it: the
+        receipt is compared against these values during submission and on every
+        later recovery, instead of against whatever the receipt itself claims.
+        ``launch_generation`` is never updated afterwards, while ``generation``
+        keeps tracking the supervisor that currently owns the job.  Both may be
+        ``None`` only when loading a record that predates this column; no new
+        job is created that way.
+        """
         timestamp = utc_now()
         with self.db:
             self.db.execute(
                 """INSERT INTO jobs (job_id,worker,workspace,root,prompt,argv,state,
-                       log_path,deadline_at,generation,created_at,updated_at)
-                   VALUES (?,?,?,?,?,?,'queued',?,?,?,?,?)""",
+                       log_path,deadline_at,generation,launch_tag,
+                       launch_generation,created_at,updated_at)
+                   VALUES (?,?,?,?,?,?,'queued',?,?,?,?,?,?,?)""",
                 (job_id, worker, workspace, str(root), prompt, json.dumps(argv),
-                 str(log_path), deadline_at, generation, timestamp, timestamp),
+                 str(log_path), deadline_at, generation, launch_tag,
+                 launch_generation, timestamp, timestamp),
             )
-            self._event(job_id, "queued", timestamp, "accepted before launch")
+            self._event(
+                job_id, "queued", timestamp,
+                f"accepted before launch; expected launch tag {launch_tag!r}"
+                f" from generation {launch_generation!r}",
+            )
 
     def _event(self, job_id, state, timestamp, reason):
         self.db.execute(
@@ -191,7 +235,8 @@ class Journal:
 
     def transition(self, job_id, state, *, reason="", generation=None,
                    exit_code=None, pgid=None, worker_pid=None,
-                   worker_start=None, worker_tag=None, acknowledged=None) -> None:
+                   worker_start=None, worker_tag=None, acknowledged=None,
+                   receipt=None, receipt_state=None) -> None:
         timestamp = utc_now()
         assignments = ["state=?", "updated_at=?"]
         values: list = [state, timestamp]
@@ -199,6 +244,7 @@ class Journal:
             ("exit_code", exit_code), ("pgid", pgid), ("worker_pid", worker_pid),
             ("worker_start", worker_start), ("worker_tag", worker_tag),
             ("acknowledged", acknowledged), ("generation", generation),
+            ("receipt", receipt), ("receipt_state", receipt_state),
         ):
             if value is not None:
                 assignments.append(f"{column}=?")
