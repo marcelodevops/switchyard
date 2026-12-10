@@ -40,14 +40,44 @@ session before expecting dispatch. This PR does not edit global configuration.
 2. `dispatch_submit(worker, workspace, prompt)` starts an explicitly authorized
    task and immediately returns a job ID.
 3. `dispatch_result(job_id)` returns queued/running/succeeded/failed/interrupted
-   state and the worker report. Poll while running. Worker reports require
+   or unknown state and the worker report. Poll while running. Worker reports require
    independent review; successful worker execution is not verified task completion.
-4. `dispatch_result(job_id, forget=true)` frees a terminal result.
+4. `dispatch_jobs()` lists recoverable job IDs, states and timestamps, including
+   jobs whose submit response was lost.
+5. `dispatch_result(job_id, forget=true)` hides a succeeded/failed/reconciled
+   result from normal polling and frees capacity, but retains its journal
+   evidence. Active and unresolved (`unknown`, `interrupted`, `orphaned`) jobs
+   cannot be forgotten.
+6. Operator reconciliation is **not** exposed on the MCP tool surface. To
+   reconcile an `unknown`, `interrupted`, or `orphaned` job, stop the dispatch
+   server and run the separate local administrative CLI:
+
+   ```sh
+   switchyard-reconcile --state-db /absolute/private/path/jobs.sqlite3 reconcile \
+     --job-id <id> --decision confirmed_stopped \
+     --evidence "ps confirmed worker and descendants exited; git status clean" \
+     --reason "operator verified worker stopped" \
+     --confirm-worker-stopped
+   ```
+
+   Allowed decisions are `confirmed_stopped`, `abandoned`, and
+   `completed_externally`. Non-empty documented `--evidence`, `--reason`, and
+   explicit `--confirm-worker-stopped` attestation are required regardless of
+   decision. The workspace quarantine is released only after the SQLite
+   reconciliation transaction commits. Reconciliation never retries execution and
+   does not mark task completion as independently verified (`verified` remains
+   `false`).
+
+   **Trust boundary:** Removing reconciliation from MCP prevents MCP callers
+   from self-clearing quarantined workspaces. The administrative CLI relies on
+   local OS user-level file permissions (`0600` DB/lock files, `0700` state
+   directory) and does not trust caller-supplied role strings. Processes running
+   under the same OS user account share access to local user files.
 
 Only startup-approved aliases can select a directory. Symlink aliases resolve
 to the same busy key. Simultaneous requests to that worktree are rejected.
-Other terminals, other server processes and other worktrees are not locked.
-The server retains at most 128 jobs and 64 KiB of each completed output,
+Other terminals, servers using a different database, and other worktrees are not locked.
+The server exposes at most 128 unforgotten jobs and 64 KiB of each completed output,
 marking truncation explicitly. Prompts are limited to 32 KiB UTF-8.
 
 **Working directory is not a sandbox.** Workers retain their installed tools,
@@ -57,11 +87,62 @@ and workers you intend to authorize. Do not send secrets in prompts or assume
 worker output is secret-free. There is no automatic merge/release prohibition
 enforced by this adapter: task scope and worker permissions govern actions.
 
-Jobs are in memory, with no persistence or automatic retry. Restart loses job
-IDs/results. An unknown ID or disconnected client does not establish that no
-work occurred: inspect the worktree and worker processes before retrying.
-Cancellation reaps the direct CLI child; descendant cleanup and crash recovery
-are not guaranteed. This bridge is a bounded handoff, not a durable orchestrator.
+## Durable journal and recovery (P0 first increment)
+
+The production server writes to a private SQLite file at
+`~/.local/state/switchyard/dispatch.sqlite3` by default. Set an explicit
+`--state-db /absolute/private/path/jobs.sqlite3` if needed; keep that path
+stable across server restarts. Use a local POSIX filesystem (macOS/Linux);
+one live dispatch server may own a given database at a time. A second server
+using that file fails startup rather than treating live jobs as abandoned.
+This limits simultaneous stdio clients until a shared-supervisor design exists.
+Do not work around the lock with another database for the same worktree.
+
+The journal commits the job ID, worker, canonical worktree path, prompt and
+timestamp before launch, and commits each state transition and bounded result
+before exposing it. Results include transition history and `verified: false`.
+The worker's success claim is never independent verification.
+If a journal write fails, new submissions stop. An affected in-flight job
+reports `unknown` with `state_persisted: false` and
+`journal_healthy: false`, rather than implying execution is still ongoing.
+The last committed history remains available if the database is readable;
+its workspace stays quarantined.
+
+On restart, queued/running jobs from the previous process become `unknown`.
+Their workers may still be executing, may have exited, or may never have
+started. An interrupted invocation is also unresolved because descendant
+cleanup is not guaranteed. Both quarantine the original canonical worktree,
+even if its configured alias changes. No job is replayed automatically.
+Confirmed orphan detection and heartbeats remain subsequent increments.
+For `unknown`, `interrupted`, and `orphaned` jobs, use `switchyard-reconcile`
+only after stopping the dispatch server, inspecting local processes, workspace
+files, and Git state, and recording concrete evidence with
+`--confirm-worker-stopped`. Do not delete the database or switch databases to
+bypass quarantine. Reconciliation is rejected for active (`queued`/`running`)
+jobs, already-reconciled jobs, terminal (`succeeded`/`failed`) jobs, missing/empty
+evidence, missing attestation, or when `journal_healthy` is `false`. Original
+job assignments, transition history, and worker reports are preserved in the
+journal.
+
+**Lock migration safety:** `JobStore` acquires an exclusive `flock` on a
+`0600` sidecar lockfile (`<db>.lock`) to avoid macOS SQLite lock conflicts, and
+probes the database file itself before opening SQLite so it fails closed if a
+legacy PR #3 server still holds the obsolete database-file lock. Mixed-version
+execution with PR #3 is unsupported; do not deploy PR #3 independently with the
+obsolete database-file lock.
+
+The file persists prompts and bounded worker reports, including forgotten
+records. Keep it out of Git, shared folders, and logs; do not send secrets
+in prompts. Files with group/other permission bits are rejected. Retention
+and archival policy remain operator concerns; forgotten records are not
+physically deleted. Before upgrading from the in-memory version, drain and
+independently reconcile any outstanding jobs: lost legacy records cannot be
+reconstructed.
+
+An unknown ID still does not establish that no work occurred. Worker-reported
+failure is not proof of absence of side effects. Cross-database workspace
+ownership, descendant supervision, and durable task idempotency are not yet
+implemented.
 
 ## Validation boundary
 
@@ -115,7 +196,7 @@ codex mcp get switchyard-dispatch
 ```
 
 Open a new Desktop conversation using that local Mac host and confirm
-`dispatch_targets`, `dispatch_submit`, and `dispatch_result` are actually
+`dispatch_targets`, `dispatch_submit`, `dispatch_jobs`, and `dispatch_result` are actually
 present. A cloud-hosted session or browser conversation does not automatically
 inherit local tools. Registering a server is not proof that the current chat
 can call it. Do not expose an unauthenticated HTTP dispatch server to bridge
@@ -130,5 +211,7 @@ been run on Marcelo's Mac by the cloud test environment.
 
 The suite also includes a real MCP stdio client/server submit-and-poll round
 trip against a local **stub** Codex executable. That validates transport and
-background job survival between calls, not provider authentication or model
-availability.
+background job survival between calls and recovery across a new server process.
+A separate SIGKILL regression test leaves a real stub child running, confirms
+unknown-state recovery, and verifies quarantine without replay. These tests do
+not establish provider authentication, model availability, or macOS runtime behavior.

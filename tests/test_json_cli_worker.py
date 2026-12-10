@@ -97,7 +97,7 @@ def test_config_and_targets(tmp_path, kind, cls):
     registry = build_registry_from_config(config)
     assert isinstance(registry.get(kind), cls)
     (tmp_path / ".git").mkdir()
-    targets = DispatchBridge(registry, {"pb": tmp_path}).targets()
+    targets = DispatchBridge(registry, {"pb": tmp_path}, tmp_path / "jobs.sqlite3").targets()
     assert targets["workers"][0]["name"] == kind
 
 
