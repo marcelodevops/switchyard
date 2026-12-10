@@ -53,6 +53,8 @@ CREATE TABLE IF NOT EXISTS jobs (
     worker_pid INTEGER,
     worker_start TEXT,
     worker_tag TEXT,
+    receipt TEXT,
+    receipt_state TEXT,
     deadline_at REAL,
     generation TEXT NOT NULL,
     acknowledged INTEGER NOT NULL DEFAULT 0,
@@ -85,6 +87,11 @@ CREATE TABLE IF NOT EXISTS reconciliations (
     reconciled_at TEXT NOT NULL
 );
 """
+
+
+#: Columns added after the first prototype journals existed.  ``CREATE TABLE IF
+#: NOT EXISTS`` does not widen an existing table, so they are added explicitly.
+MIGRATIONS = (("receipt", "TEXT"), ("receipt_state", "TEXT"))
 
 
 def utc_now() -> str:
@@ -136,9 +143,19 @@ class Journal:
             self.db.execute("PRAGMA journal_mode=WAL")
             self.db.execute("PRAGMA synchronous=FULL")
             self.db.executescript(SCHEMA)
+            self._migrate()
         except BaseException:
             self._lock.close()
             raise
+
+    def _migrate(self) -> None:
+        present = {row["name"] for row in self.db.execute("PRAGMA table_info(jobs)")}
+        with self.db:
+            for name, declaration in MIGRATIONS:
+                if name not in present:
+                    self.db.execute(
+                        f"ALTER TABLE jobs ADD COLUMN {name} {declaration}"
+                    )
 
     # -- lifecycle ---------------------------------------------------------
     def close(self) -> None:
@@ -191,7 +208,8 @@ class Journal:
 
     def transition(self, job_id, state, *, reason="", generation=None,
                    exit_code=None, pgid=None, worker_pid=None,
-                   worker_start=None, worker_tag=None, acknowledged=None) -> None:
+                   worker_start=None, worker_tag=None, acknowledged=None,
+                   receipt=None, receipt_state=None) -> None:
         timestamp = utc_now()
         assignments = ["state=?", "updated_at=?"]
         values: list = [state, timestamp]
@@ -199,6 +217,7 @@ class Journal:
             ("exit_code", exit_code), ("pgid", pgid), ("worker_pid", worker_pid),
             ("worker_start", worker_start), ("worker_tag", worker_tag),
             ("acknowledged", acknowledged), ("generation", generation),
+            ("receipt", receipt), ("receipt_state", receipt_state),
         ):
             if value is not None:
                 assignments.append(f"{column}=?")

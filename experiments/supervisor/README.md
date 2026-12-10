@@ -28,7 +28,10 @@ One long-lived supervisor process per state directory:
   tag): a record missing any one of them is unverified and is never adopted,
   signalled or reported as running;
 - keeps a workspace quarantined when the worker exits but descendants are still
-  active in its process group, and bounds every termination wait.
+  active in its process group, and bounds every termination wait;
+- records a **durable launch receipt** (`state_dir/receipts/<job_id>.json`) from
+  the child, before the worker task executes, so a crash between the fork and the
+  identity commit is decidable instead of ambiguous (see below).
 
 ## Run it
 
@@ -93,6 +96,46 @@ Kill the supervisor with `SIGKILL` and watch the worker keep writing its log; st
 the supervisor again and `result` reports `unknown` with the full output and
 `adopted`/`unverified` in the history — never a replay.
 
+## Launch receipts (P1.4b)
+
+Crash window: the supervisor forks the worker and then commits its identity to
+the journal. A crash in between used to leave a `queued` row that could not be
+told apart from "never launched".
+
+The supervisor no longer spawns the worker directly. It spawns
+`experiments/supervisor/launch.py`, which is a tiny prefix that will *become* the
+worker:
+
+1. read `SWITCHYARD_LAUNCH_RECEIPT`, `SWITCHYARD_JOB_ID`,
+   `SWITCHYARD_SUPERVISOR_TAG` and `SWITCHYARD_SUPERVISOR_GENERATION`;
+2. write `{version, job_id, pid, start_token, tag, generation, written_at}`;
+3. only then `execve` the real worker argv.
+
+The write is atomic and durable: the payload goes to a temporary file in the same
+directory, is `fsync`ed, renamed over the final name, and the directory is
+`fsync`ed. A reader sees either no file or a complete one, and a crash leaves at
+most a stray `.<name>.<pid>.tmp`. `execve` keeps the pid and the kernel start
+token, so the receipt describes the process that runs the worker task.
+
+`submit` waits (bounded, `RECEIPT_WAIT = 5s`) for the receipt and then requires
+both the receipt and a live identity check (`pid` + start token + env tag) to
+agree before the row becomes `running`. Recovery validates the receipt for every
+`queued`/`running` row:
+
+| Verdict | Cause | Result |
+|---|---|---|
+| `ok` | receipt parses and matches this job | `queued` + verified worker -> adopt as `running`; otherwise `unknown` |
+| `missing` | no file: the child never reached the write, so the worker task never ran | `unknown`, quarantined |
+| `corrupt` | truncated, empty, oversized, wrong version, bad fields | `unknown`, quarantined |
+| `stale` | recorded pid now belongs to a different process (pid reuse) | `unknown`, quarantined |
+| `mismatched` | receipt is for another job/tag/generation | `unknown`, quarantined |
+
+Anything but `ok` is "identity uncertain": the workspace stays reserved, no
+signal is sent unless the *live* process still proves it is ours, and nothing is
+replayed. Rejected receipts that still parse are stored in the journal
+(`receipt_state`, `receipt`) as audit evidence, and `result` reports
+`launch_receipt: {state, durable}`.
+
 ## Protocol (v1)
 
 Request (one line, ≤64 KiB):
@@ -132,7 +175,7 @@ Real supervisor processes, real Unix sockets, real stub executables, real
 | `test_second_supervisor_cannot_own_the_same_state_dir` | ownership |
 | `test_unknown_job_keeps_quarantine_across_a_second_restart` | quarantine survives repeated restarts |
 | `test_forgetting_a_resolved_job_does_not_release_another_jobs_reservation` | forget cannot release another job |
-| `test_acknowledging_one_unresolved_job_keeps_another_jobs_reservation` | ack cannot release another job |
+| `test_reconciling_one_unresolved_job_keeps_another_jobs_reservation` | reconcile cannot release another job |
 | `test_running_job_cannot_be_forgotten` | unresolved jobs cannot be forgotten |
 | `test_unresolved_state_keeps_quarantine_across_restarts` | `interrupted`/`orphaned` quarantine survives restarts |
 | `test_client_protocol_cannot_clear_a_quarantined_workspace` | acknowledgement is not a client op |
@@ -144,6 +187,15 @@ Real supervisor processes, real Unix sockets, real stub executables, real
 | `test_identity_requires_a_nonempty_launch_tag` | complete identity incl. launch tag |
 | `test_journal_write_failure_is_exposed_without_a_durable_state` | journal failure is not reported as a state |
 | `test_submit_fails_closed_when_the_running_transition_cannot_be_written` | no misleading `running` after a failed write |
+| `test_launch_receipt_describes_the_worker_before_it_produces_output` | receipt matches the live worker, `0600`, no temp file |
+| `test_receipt_write_failure_stops_the_worker_task_from_running` | the worker task never runs without a durable receipt |
+| `test_receipt_validation_classifies_every_rejection` | missing/corrupt/stale/mismatched classification |
+| `test_receipt_paths_cannot_escape_the_receipts_directory` | receipt paths cannot escape `receipts/` |
+| `test_crash_after_spawn_before_identity_commit_is_adopted_from_the_receipt` | crash window between fork and identity commit is adopted, not replayed |
+| `test_rejected_receipt_keeps_a_queued_launch_unresolved[missing|corrupt|stale|mismatched]` | every rejected receipt keeps the launch unresolved |
+| `test_verified_identity_without_a_receipt_is_not_adopted` | adoption needs the receipt, not only a live identity |
+| `test_mismatched_receipt_is_not_adopted_even_when_the_identity_verifies` | a receipt from another launch is refused |
+| `test_adopted_launch_survives_a_second_restart_without_replay` | receipt-backed adoption keeps quarantine across restarts |
 
 ## Deliberate limitations
 
@@ -160,3 +212,10 @@ Real supervisor processes, real Unix sockets, real stub executables, real
 - Residual identity/signal race: the verified pid can in principle exit between
   verification and `killpg`. Verification runs before the first signal only, and
   the group id cannot be recycled while any member is alive.
+- `submit` blocks for up to `RECEIPT_WAIT` (5s) waiting for the receipt. On a host
+  slower than that the launch is refused, quarantined and left for an operator
+  rather than adopted without evidence.
+- Receipts are never pruned: one small `0600` file per launch stays in
+  `state_dir/receipts/` as audit evidence, including for forgotten jobs.
+- A receipt proves *which* process was launched, not what it did: it carries no
+  outcome, and an adopted worker's exit status remains unknowable (`unknown`).
