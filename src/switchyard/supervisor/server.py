@@ -34,6 +34,7 @@ from ..job_store import JobStore, UNRESOLVED_STATES
 from ..json_cli_worker import CodexWorker, OpenCodeWorker
 from ..qoder_worker import QoderWorker
 from ..registry import WorkerRegistry
+from . import identity, receipt
 from .output_store import (
     DEFAULT_MAX_JOB_BYTES, DEFAULT_MAX_READ_BYTES, DEFAULT_READ_BYTES,
     OutputStorageError, OutputStore, OutputValidationError,
@@ -237,7 +238,7 @@ class Supervisor:
     def __init__(self, config: SupervisorConfig):
         self.config = config
         self.generation = uuid.uuid4().hex
-        self.start_token = _supervisor_start_token(os.getpid())
+        self.start_token = identity.start_token(os.getpid())
         self._closed = False
         self._state_lock = None
         self.store = None
@@ -266,8 +267,8 @@ class Supervisor:
                 if config.workers_config is not None else WorkerRegistry()
             )
             # Reuses JobStore directly: enforces single-owner flock on <state_db>.lock
-            # + legacy DB lock probe, and transitions leftover queued/running -> unknown.
-            self.store = JobStore(config.state_db)
+            # + legacy DB lock probe; Supervisor runs receipt-aware startup recovery.
+            self.store = JobStore(config.state_db, recover_on_open=False)
             self.output_store = OutputStore(
                 self.config.state_dir / "logs",
                 max_job_bytes=config.max_output_bytes,
@@ -283,9 +284,7 @@ class Supervisor:
             self.stop_event = asyncio.Event()
             self._heartbeat_task: asyncio.Task | None = None
             self._server: asyncio.AbstractServer | None = None
-            for row in self.store.visible():
-                if row["state"] in ("queued", "running", *UNRESOLVED_STATES):
-                    self._reserve(Path(row["root"]), row["job_id"])
+            self._recover_on_startup()
         except BaseException:
             self.close()
             raise
@@ -304,6 +303,128 @@ class Supervisor:
                 self._state_lock.close()
             except Exception:
                 pass
+
+    def _launch_evidence(self, row, *, live: bool = True) -> tuple[receipt.Verdict, identity.ProcessIdentity | None]:
+        job_id = row["job_id"]
+        launch_tag = row["launch_tag"]
+        launch_gen = row["launch_generation"]
+        ident = identity.identity_from_row(
+            row["worker_pid"], row["worker_start"], row["worker_tag"]
+        )
+        if not isinstance(launch_tag, str) or not launch_tag:
+            return receipt.Verdict(
+                receipt.MISMATCHED, "job has no persisted pre-launch tag"
+            ), ident
+        if not isinstance(launch_gen, str) or not launch_gen:
+            return receipt.Verdict(
+                receipt.MISMATCHED, "job has no persisted launch generation"
+            ), ident
+        if ident is not None and ident.tag != launch_tag:
+            return receipt.Verdict(
+                receipt.MISMATCHED, "recorded worker tag differs from launch tag"
+            ), ident
+        try:
+            path = receipt.path_for(self.config.state_dir, job_id)
+        except ValueError as exc:
+            return receipt.Verdict(receipt.MISMATCHED, str(exc)), ident
+        verdict = receipt.validate(
+            path, job_id=job_id, tag=launch_tag, generation=launch_gen, live=live
+        )
+        if ident is None and verdict.ok and verdict.receipt is not None:
+            ident = identity.ProcessIdentity(
+                verdict.receipt.pid, verdict.receipt.start_token, verdict.receipt.tag
+            )
+        return verdict, ident
+
+    def _recover_on_startup(self) -> None:
+        """Fail-closed startup recovery using persisted launch expectations and receipts."""
+        for row in self.store.visible():
+            job_id = row["job_id"]
+            root = Path(row["root"])
+            state = row["state"]
+            if state in ("queued", "running", *UNRESOLVED_STATES):
+                self._reserve(root, job_id)
+            if state not in ("queued", "running"):
+                continue
+            verdict, ident = self._launch_evidence(row, live=True)
+            verified = ident is not None and ident.verify()
+            corroborated = verified and receipt.matches(
+                verdict, pid=ident.pid, start_token=ident.start_token, tag=ident.tag
+            )
+            evidence_json = verdict.receipt.to_json() if verdict.receipt is not None else None
+            if corroborated:
+                reason = (
+                    "launch receipt and process identity verified after restart;"
+                    " worker outcome unknown without active supervision, not replayed"
+                )
+                extra = {
+                    "worker_pid": ident.pid,
+                    "worker_start": ident.start_token,
+                    "worker_tag": ident.tag,
+                    "receipt_state": receipt.OK,
+                    "receipt": evidence_json,
+                }
+            else:
+                reason = (
+                    f"launch receipt rejected ({verdict.state}): {verdict.detail};"
+                    " outcome unknown, not replayed, workspace quarantined"
+                )
+                extra = {
+                    "receipt_state": verdict.state,
+                    "receipt": evidence_json,
+                }
+            try:
+                self.store.transition(job_id, "unknown", "", False, reason, **extra)
+            except (OSError, sqlite3.Error):
+                self.journal_healthy = False
+
+    def prepare_launch(
+        self,
+        job_id: str,
+        worker: str,
+        workspace: str,
+        root: Path,
+        prompt: str,
+    ) -> dict:
+        """Atomically persist launch tag and generation before any process is spawned."""
+        launch_tag = secrets.token_hex(16)
+        launch_generation = self.generation
+        receipt_path = receipt.path_for(self.config.state_dir, job_id)
+        try:
+            self.store.create(
+                job_id,
+                worker,
+                workspace,
+                root,
+                prompt,
+                launch_tag=launch_tag,
+                launch_generation=launch_generation,
+                generation=self.generation,
+            )
+        except (OSError, sqlite3.Error):
+            self.journal_healthy = False
+            raise
+        self._reserve(Path(root), job_id)
+        return {
+            "job_id": job_id,
+            "launch_tag": launch_tag,
+            "launch_generation": launch_generation,
+            "receipt_path": receipt_path,
+            "env": {
+                identity.TAG_ENV: launch_tag,
+                receipt.GENERATION_ENV: launch_generation,
+                receipt.PATH_ENV: str(receipt_path),
+                "SWITCHYARD_JOB_ID": job_id,
+            },
+        }
+
+    def verify_launch_receipt(self, job_id: str, *, live: bool = True) -> receipt.Verdict:
+        """Validate a job's receipt against its persisted launch tag and generation."""
+        row = self.store.db.execute("SELECT * FROM jobs WHERE job_id=?", (job_id,)).fetchone()
+        if row is None:
+            raise ValueError(f"unknown job: {job_id}")
+        verdict, _ = self._launch_evidence(row, live=live)
+        return verdict
 
     def _reserve(self, root: Path, job_id: str) -> None:
         self.reservations.setdefault(root, set()).add(job_id)
@@ -543,6 +664,12 @@ class Supervisor:
                 raise ProtocolError("journal_unavailable", f"journal write failed: {exc}") from exc
             self._release(Path(row["root"]), job_id)
 
+        ident = identity.identity_from_row(
+            row["worker_pid"], row["worker_start"], row["worker_tag"]
+        )
+        worker_alive = bool(
+            row["state"] == "running" and ident is not None and ident.verify()
+        )
         return {
             "job_id": row["job_id"],
             "worker": row["worker"],
@@ -560,6 +687,15 @@ class Supervisor:
             "quarantined": row["job_id"] in self._holders(Path(row["root"])),
             "reconciliation": self.store.reconciliation(job_id),
             "history": self.store.history(job_id),
+            "worker_alive": worker_alive,
+            "launch_receipt": {
+                "state": row["receipt_state"],
+                "durable": row["receipt_state"] in receipt.CONFIRMED,
+                "proves_identity": row["receipt_state"] == receipt.OK,
+                "proves_execve": False,
+                "refused_pre_exec": row["exit_code"] == receipt.REFUSED_EXIT,
+                "launch_generation": row["launch_generation"],
+            },
             "verified": False,
             "state_persisted": True,
             "journal_healthy": self.journal_healthy,
