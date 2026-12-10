@@ -553,13 +553,13 @@ def test_exit_code_78_evidence_separation(tmp_path: Path) -> None:
             assert r1["launch_receipt"]["proves_identity"] is True
             assert r1["execution_evidence"] == {"exit_code": 78, "pre_exec_refusal": False}
 
-            # 2. Missing receipt + exit_code=78 -> pre_exec_refusal is True
+            # 2. Missing receipt + exit_code=78 -> pre_exec_refusal is "unknown" (insufficient evidence)
             sup.prepare_launch("exit78-missing", "agy", "w1", workspace.resolve(), "task")
             sup.store.transition("exit78-missing", "running", "", False, "running")
             sup.store.transition("exit78-missing", "failed", "", False, "exited 78", exit_code=78)
             r2 = sup._result({"job_id": "exit78-missing"})
             assert r2["launch_receipt"]["state"] == receipt.MISSING
-            assert r2["execution_evidence"] == {"exit_code": 78, "pre_exec_refusal": True}
+            assert r2["execution_evidence"] == {"exit_code": 78, "pre_exec_refusal": "unknown"}
 
             # 3. Missing receipt + exit_code=1 -> pre_exec_refusal is "unknown"
             sup.prepare_launch("exit1-missing", "agy", "w1", workspace.resolve(), "task")
@@ -567,6 +567,135 @@ def test_exit_code_78_evidence_separation(tmp_path: Path) -> None:
             sup.store.transition("exit1-missing", "failed", "", False, "exited 1", exit_code=1)
             r3 = sup._result({"job_id": "exit1-missing"})
             assert r3["execution_evidence"] == {"exit_code": 1, "pre_exec_refusal": "unknown"}
+        finally:
+            sup.close()
+    finally:
+        proc.kill()
+        proc.wait(timeout=5)
+        shutil.rmtree(state_dir, ignore_errors=True)
+
+
+def test_unavailable_start_token_reports_unknown_liveness_and_unverified_identity(tmp_path: Path) -> None:
+    """When start_token() returns None for a live process, liveness must be unknown and identity unverified."""
+    state_dir = _make_state_dir()
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    (workspace / ".git").mkdir()
+    cfg_path = _write_config(state_dir, workspace)
+    repo_src = str(Path(__file__).resolve().parents[1] / "src")
+
+    worker_proc = None
+    try:
+        sup = Supervisor(load_config(cfg_path))
+        try:
+            prep = sup.prepare_launch("tok-none", "agy", "w1", workspace.resolve(), "long task")
+            env = {**os.environ, "PYTHONPATH": repo_src, **prep["env"]}
+            worker_proc = subprocess.Popen(
+                [*receipt.launcher_argv(), sys.executable, "-c", "import time; time.sleep(30)"],
+                cwd=str(workspace),
+                env=env,
+                start_new_session=True,
+            )
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                if Path(prep["receipt_path"]).exists():
+                    v = receipt.validate(
+                        Path(prep["receipt_path"]),
+                        job_id="tok-none",
+                        tag=prep["launch_tag"],
+                        generation=prep["launch_generation"],
+                    )
+                    if v.ok:
+                        break
+                time.sleep(0.02)
+            ident = identity.capture(worker_proc.pid, prep["launch_tag"])
+            assert ident is not None
+            sup.store.transition(
+                "tok-none",
+                "running",
+                "",
+                False,
+                "running",
+                worker_pid=ident.pid,
+                worker_start=ident.start_token,
+                worker_tag=ident.tag,
+            )
+
+            live_res = sup._result({"job_id": "tok-none"})
+            assert live_res["worker_alive"] is True
+            assert live_res["identity_verified"] is True
+
+            with patch.object(identity, "start_token", return_value=None):
+                unavail_res = sup._result({"job_id": "tok-none"})
+            assert unavail_res["worker_alive"] == "unknown"
+            assert unavail_res["identity_verified"] is False
+            assert unavail_res["quarantined"] is True
+        finally:
+            sup.close()
+    finally:
+        if worker_proc is not None:
+            worker_proc.kill()
+            worker_proc.wait(timeout=5)
+        shutil.rmtree(state_dir, ignore_errors=True)
+
+
+def test_historical_and_current_receipt_evidence_are_separated(tmp_path: Path) -> None:
+    """Persisted historical receipt_state must not be mixed with current receipt validation."""
+    state_dir = _make_state_dir()
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    (workspace / ".git").mkdir()
+    cfg_path = _write_config(state_dir, workspace)
+
+    proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+    try:
+        tok = identity.start_token(proc.pid)
+        assert tok
+
+        sup = Supervisor(load_config(cfg_path))
+        try:
+            # Case A: Historical DB receipt_state="mismatched", current receipt on disk is valid OK.
+            p1 = sup.prepare_launch("hist-ok", "agy", "w1", workspace.resolve(), "task")
+            receipt.write(
+                Path(p1["receipt_path"]),
+                job_id="hist-ok",
+                pid=proc.pid,
+                start_token=tok,
+                tag=p1["launch_tag"],
+                generation=p1["launch_generation"],
+            )
+            sup.store.transition(
+                "hist-ok",
+                "unknown",
+                "",
+                False,
+                "prior mismatch",
+                worker_pid=proc.pid,
+                worker_start=tok,
+                worker_tag=p1["launch_tag"],
+                receipt_state=receipt.MISMATCHED,
+            )
+            r1 = sup._result({"job_id": "hist-ok"})
+            assert r1["launch_receipt"]["state"] == receipt.OK
+            assert r1["launch_receipt"]["proves_identity"] is True
+            assert r1["launch_receipt"]["durable"] is True
+            assert r1["historical_receipt"] == {"state": receipt.MISMATCHED, "durable": True}
+
+            # Case B: Historical DB receipt_state="ok", current receipt on disk is missing.
+            sup.prepare_launch("hist-miss", "agy", "w1", workspace.resolve(), "task")
+            sup.store.transition(
+                "hist-miss",
+                "unknown",
+                "",
+                False,
+                "recovered earlier",
+                receipt_state=receipt.OK,
+            )
+            r2 = sup._result({"job_id": "hist-miss"})
+            assert r2["launch_receipt"]["state"] == receipt.MISSING
+            assert r2["launch_receipt"]["proves_identity"] is False
+            assert r2["launch_receipt"]["durable"] is False
+            assert r2["historical_receipt"] == {"state": receipt.OK, "durable": True}
         finally:
             sup.close()
     finally:
