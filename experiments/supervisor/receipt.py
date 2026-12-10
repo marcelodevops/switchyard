@@ -34,7 +34,9 @@ VERSION = 1
 DIRNAME = "receipts"
 #: Absolute path of the receipt the child must write before running the worker.
 PATH_ENV = "SWITCHYARD_LAUNCH_RECEIPT"
-#: Which supervisor generation ordered this launch (audit only, never a key).
+#: The *original* launch generation: which supervisor ordered this launch.  It
+#: is persisted with the job and never rewritten, so it stays comparable after
+#: any number of restarts even though the current generation changes every time.
 GENERATION_ENV = "SWITCHYARD_SUPERVISOR_GENERATION"
 #: A receipt is a few hundred bytes; anything larger is not one of ours.
 MAX_BYTES = 4096
@@ -142,18 +144,45 @@ def launcher_argv() -> list[str]:
 
 
 def _fsync_dir(path: Path) -> None:
-    """Make the rename itself durable, not just the file contents."""
+    """Make the rename itself durable, not just the file contents.
+
+    Failure is *never* ignored.  A receipt whose directory entry was not made
+    durable can disappear in a crash, which would turn "this worker ran" back
+    into "nothing is known" - so a directory that cannot be opened or fsynced
+    makes the whole receipt untrustworthy and the launch is refused.
+    """
     flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
     try:
         fd = os.open(path, flags)
-    except OSError:
-        return
+    except OSError as exc:
+        raise ReceiptError(
+            f"launch receipts directory {path} cannot be opened for fsync: {exc}"
+        ) from exc
     try:
         os.fsync(fd)
-    except OSError:
-        pass
+    except OSError as exc:
+        raise ReceiptError(
+            f"launch receipts directory {path} cannot be fsynced: {exc}"
+        ) from exc
     finally:
         os.close(fd)
+
+
+def _unlink_quietly(path: Path) -> None:
+    try:
+        path.unlink()
+    except OSError:
+        pass
+
+
+def _write_all(fd: int, payload: bytes) -> None:
+    """A short write is not a receipt: keep writing until the payload is out."""
+    view = memoryview(payload)
+    while view:
+        written = os.write(fd, view)
+        if written <= 0:
+            raise ReceiptError("launch receipt write made no progress")
+        view = view[written:]
 
 
 def write(path: Path, *, job_id: str, pid: int, start_token: str, tag: str,
@@ -164,6 +193,10 @@ def write(path: Path, *, job_id: str, pid: int, start_token: str, tag: str,
     in the same directory, renamed over the final name, and the directory is
     fsynced.  A reader therefore sees either no file or a complete one, and a
     crash can only leave a stray temporary file, never a half receipt.
+
+    Any failure - including a full disk, a short write and a directory that
+    cannot be fsynced - removes what was written and raises, so a caller can
+    never mistake "the file exists" for "the receipt is durable".
     """
     receipt = Receipt(
         job_id=job_id, pid=pid, start_token=start_token, tag=tag,
@@ -172,6 +205,7 @@ def write(path: Path, *, job_id: str, pid: int, start_token: str, tag: str,
     if not _valid_job_id(receipt.job_id):
         raise ReceiptError(f"job id {receipt.job_id!r} cannot name a launch receipt")
     path = Path(path)
+    directory_created = not path.parent.exists()
     path.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
     os.chmod(path.parent, 0o700)
     tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
@@ -179,18 +213,25 @@ def write(path: Path, *, job_id: str, pid: int, start_token: str, tag: str,
     try:
         fd = os.open(tmp, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
         try:
-            os.write(fd, payload)
+            _write_all(fd, payload)
             os.fsync(fd)
         finally:
             os.close(fd)
         os.replace(tmp, path)
     except BaseException:
-        try:
-            tmp.unlink()
-        except OSError:
-            pass
+        _unlink_quietly(tmp)
         raise
-    _fsync_dir(path.parent)
+    try:
+        _fsync_dir(path.parent)
+        if directory_created:
+            # A directory created by this launch is only durable once its own
+            # entry is on disk too.
+            _fsync_dir(path.parent.parent)
+    except BaseException:
+        # The rename happened but did not reach the disk.  Leave no receipt a
+        # reader could mistake for durable evidence.
+        _unlink_quietly(path)
+        raise
     return receipt
 
 
@@ -198,10 +239,13 @@ def validate(path: Path, *, job_id: str | None = None, tag: str | None = None,
              generation: str | None = None, live: bool = False) -> Verdict:
     """Classify one receipt file without trusting any of its contents.
 
-    ``job_id``/``tag``/``generation`` are the expectations from the journal; a
-    disagreement is ``mismatched``.  ``live`` additionally compares the kernel
-    start token of the recorded pid, which is the only way to tell a receipt of
-    a finished worker from one whose pid has already been reused (``stale``).
+    ``job_id``/``tag``/``generation`` are the expectations persisted *before* the
+    spawn; a disagreement is ``mismatched``, and that verdict stands even if the
+    recorded pid is a genuinely live process.  Callers pass every expectation
+    they persisted; ``validate`` never infers one from the receipt itself.
+    ``live`` additionally compares the kernel start token of the recorded pid,
+    which is the only way to tell a receipt of a finished worker from one whose
+    pid has already been reused (``stale``).
     """
     path = Path(path)
     try:

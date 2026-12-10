@@ -274,13 +274,20 @@ class Supervisor:
         """Never replay.  Adopt only what identity verification proves.
 
         Rules:
+        * every row is judged against the launch tag and the *original* launch
+          generation persisted with the queued job before the spawn.  A row
+          that has no such expectations (a journal from before P1.4b) or whose
+          receipt disagrees with them is unverifiable: ``unknown``, even if the
+          referenced process is genuinely alive.
         * ``queued`` at startup: the crash may have happened between journal
           create and launch, or after launch but before the identity commit.
-          Both are indistinguishable, so the job becomes ``unknown``.
-        * ``running`` with a verified identity: the same worker is still alive
-          -> adopt (keep monitoring, keep the workspace quarantined).
-        * ``running`` without verification: ``unknown``, workspace quarantined,
-          output preserved.  No new worker is started.
+          Only a receipt that agrees with those expectations and still matches
+          the live process separates them; otherwise the job becomes ``unknown``.
+        * ``running`` with a verified identity and a corroborating receipt: the
+          same worker is still alive -> adopt (keep monitoring, keep the
+          workspace quarantined).
+        * ``running`` without that corroboration: ``unknown``, workspace
+          quarantined, output preserved.  No new worker is started.
         * ``unknown``/``interrupted``/``orphaned`` from an earlier generation:
           already unresolved, so only the reservation is rebuilt.  Quarantine
           must survive every restart, not just the first one after the crash
@@ -304,10 +311,7 @@ class Supervisor:
             if state == "queued":
                 self._recover_queued(row)
                 continue
-            ident = identity.identity_from_row(
-                row["worker_pid"], row["worker_start"], row["worker_tag"]
-            )
-            verdict = self._receipt_verdict(job_id, tag=row["worker_tag"])
+            verdict, ident = self._launch_evidence(row)
             verified = ident is not None and ident.verify()
             corroborated = verified and receipt.matches(
                 verdict, pid=ident.pid, start_token=ident.start_token, tag=ident.tag
@@ -352,11 +356,15 @@ class Supervisor:
         The receipt is written by the child before the worker task runs, so it
         is the only durable evidence that separates "the worker is running but
         the supervisor died before committing its identity" (adopt it) from
-        "the launch was never recorded" (unresolved).
+        "the launch was never recorded" (unresolved).  It only counts when it
+        agrees with the launch tag and launch generation this job was created
+        with, so a receipt can never authenticate itself.
         """
         job_id = row["job_id"]
         root = Path(row["root"])
-        verdict = self._receipt_verdict(job_id)
+        # Judged against the tag and generation persisted *before* the spawn, so
+        # a receipt cannot authenticate itself.
+        verdict, _ = self._launch_evidence(row)
         recorded = verdict.receipt
         evidence = recorded.to_json() if recorded is not None else None
         if verdict.ok:
@@ -395,13 +403,47 @@ class Supervisor:
             receipt_state=verdict.state, receipt=evidence,
         )
 
-    def _receipt_verdict(self, job_id: str, *, tag: str | None = None):
+    def _receipt_verdict(self, job_id: str, *, tag: str | None = None,
+                         generation: str | None = None):
         """Classify this job's receipt, including pid-reuse detection."""
         try:
             path = receipt.path_for(self.config.state_dir, job_id)
         except ValueError as exc:
             return receipt.Verdict(receipt.MISMATCHED, str(exc))
-        return receipt.validate(path, job_id=job_id, tag=tag or None, live=True)
+        return receipt.validate(
+            path, job_id=job_id, tag=tag, generation=generation, live=True
+        )
+
+    def _launch_evidence(
+        self, row
+    ) -> tuple[receipt.Verdict, identity.ProcessIdentity | None]:
+        """The receipt verdict and the recorded identity, judged against the journal.
+
+        The launch tag and the original launch generation are the authority,
+        because they were persisted before the spawn.  A record that has no
+        such expectations (a journal written before P1.4b) cannot be compared to
+        anything, and one whose recorded worker tag contradicts the launch it
+        ordered is self-contradictory: both are refused rather than adopted,
+        even when the referenced process is genuinely alive.
+        """
+        tag, generation = row["launch_tag"], row["launch_generation"]
+        if not tag or not generation:
+            return receipt.Verdict(
+                receipt.MISMATCHED,
+                "this record predates a persisted launch identity (launch tag and"
+                " launch generation), so its launch cannot be verified",
+            ), None
+        verdict = self._receipt_verdict(row["job_id"], tag=tag, generation=generation)
+        ident = identity.identity_from_row(
+            row["worker_pid"], row["worker_start"], row["worker_tag"]
+        )
+        if ident is not None and ident.tag != tag:
+            return receipt.Verdict(
+                receipt.MISMATCHED,
+                "the recorded worker tag differs from the launch tag this job"
+                " ordered",
+            ), None
+        return verdict, ident
 
     def _recover_transition(self, job_id, state, reason, **extra) -> bool:
         """Persist a recovery transition; False when the journal cannot record it.
@@ -553,17 +595,24 @@ class Supervisor:
         log_path = self.log_dir / f"{job_id}.log"
         deadline_at = time.time() + spec.timeout
         argv = build_argv(spec, prompt)
+        # The launch identity is decided *before* the row exists, so the queued
+        # job and the expectations it will be held to are one transaction.  The
+        # original launch generation is kept separate from the current one: it
+        # must survive any number of restarts, while ``self.generation`` changes
+        # at every start.
+        tag = secrets.token_hex(16)
+        launch_generation = self.generation
         try:
             self.journal.create(
                 job_id=job_id, worker=worker, workspace=workspace, root=root,
                 prompt=prompt, argv=argv, log_path=log_path,
                 deadline_at=deadline_at, generation=self.generation,
+                launch_tag=tag, launch_generation=launch_generation,
             )
         except sqlite3.Error as exc:
             self.journal_healthy = False
             raise ProtocolError("journal_unavailable", f"journal write failed: {exc}") from exc
         self._reserve(root, job_id)
-        tag = secrets.token_hex(16)
         try:
             receipt_path = receipt.path_for(self.config.state_dir, job_id)
         except ValueError as exc:  # pragma: no cover - job ids are uuid4 hex
@@ -575,7 +624,7 @@ class Supervisor:
             identity.TAG_ENV: tag,
             "SWITCHYARD_JOB_ID": job_id,
             receipt.PATH_ENV: str(receipt_path),
-            receipt.GENERATION_ENV: self.generation,
+            receipt.GENERATION_ENV: launch_generation,
         }
         try:
             # The launcher records a durable receipt and only then execs the
@@ -589,7 +638,9 @@ class Supervisor:
             raise ProtocolError("spawn_failed", f"worker could not be started: {exc}") from exc
         # The receipt must exist before the supervisor claims the launch is
         # running; otherwise the crash window is simply moved, not closed.
-        verdict = await self._await_receipt(receipt_path, job_id=job_id, tag=tag)
+        verdict = await self._await_receipt(
+            receipt_path, job_id=job_id, tag=tag, generation=launch_generation
+        )
         if not verdict.ok:
             await self._abandon_launch(job_id, root, process, tag, verdict=verdict)
         ident = identity.capture(process.pid, tag)
@@ -653,16 +704,20 @@ class Supervisor:
         except Exception:
             pass
 
-    async def _await_receipt(self, path: Path, *, job_id: str, tag: str):
+    async def _await_receipt(self, path: Path, *, job_id: str, tag: str,
+                            generation: str):
         """Wait a bounded time for the child's receipt, then classify it.
 
         The receipt is renamed into place atomically, so a partially written
         file never becomes visible; polling can therefore stop as soon as the
-        file exists, whatever it then classifies as.
+        file exists, whatever it then classifies as.  It is compared against the
+        tag and launch generation persisted before the spawn.
         """
         deadline = time.monotonic() + RECEIPT_WAIT
         while True:
-            verdict = receipt.validate(path, job_id=job_id, tag=tag)
+            verdict = receipt.validate(
+                path, job_id=job_id, tag=tag, generation=generation
+            )
             if verdict.state != receipt.MISSING or time.monotonic() >= deadline:
                 return verdict
             await asyncio.sleep(0.005)
@@ -854,6 +909,9 @@ class Supervisor:
             "state_persisted": state_persisted,
             "journal_healthy": self.journal_healthy,
             "supervisor_generation": row["generation"],
+            # The generation that ordered this launch: written with the queued
+            # row and never rewritten, so it keeps identifying the launch.
+            "launch_generation": row["launch_generation"],
             "current_generation": self.generation,
             "history": self.journal.history(row["job_id"]),
         }

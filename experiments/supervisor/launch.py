@@ -6,8 +6,9 @@ launcher, which is the process that will *become* the worker:
 
 1. read the receipt path, job id, launch tag and generation from the environment
    the supervisor handed it;
-2. record its own pid, kernel start token, tag and job id atomically and durably
-   (``receipt.write``);
+2. record its own pid, kernel start token, tag, job id and launch generation
+   atomically and durably (``receipt.write``), which raises instead of leaving a
+   receipt that a crash could revoke;
 3. only then ``execve`` the real worker argv.
 
 ``execve`` keeps the pid and the start token, so the receipt written here
@@ -15,8 +16,9 @@ describes the process that runs the worker task.  Because step 3 never happens
 when step 2 fails, a missing receipt means the worker task did not run.
 
 Exit code 78 (``EX_CONFIG``) means the launch was refused before the worker task
-executed; nothing was recorded, so recovery treats the job as unresolved rather
-than as "never ran".
+executed: the receipt could not be written *durably* (a failed open, a short
+write, a full disk, or a directory that cannot be fsynced).  Nothing durable was
+recorded, so recovery treats the job as unresolved rather than as "never ran".
 """
 from __future__ import annotations
 

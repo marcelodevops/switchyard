@@ -55,6 +55,8 @@ CREATE TABLE IF NOT EXISTS jobs (
     worker_tag TEXT,
     receipt TEXT,
     receipt_state TEXT,
+    launch_tag TEXT,
+    launch_generation TEXT,
     deadline_at REAL,
     generation TEXT NOT NULL,
     acknowledged INTEGER NOT NULL DEFAULT 0,
@@ -91,7 +93,14 @@ CREATE TABLE IF NOT EXISTS reconciliations (
 
 #: Columns added after the first prototype journals existed.  ``CREATE TABLE IF
 #: NOT EXISTS`` does not widen an existing table, so they are added explicitly.
-MIGRATIONS = (("receipt", "TEXT"), ("receipt_state", "TEXT"))
+#: ``launch_tag``/``launch_generation`` are the *expectations* the supervisor
+#: persisted before spawning.  Rows from older journals migrate with NULL here,
+#: which is precisely "insufficient identity evidence": they are quarantined
+#: rather than adopted.
+MIGRATIONS = (
+    ("receipt", "TEXT"), ("receipt_state", "TEXT"),
+    ("launch_tag", "TEXT"), ("launch_generation", "TEXT"),
+)
 
 
 def utc_now() -> str:
@@ -188,17 +197,35 @@ class Journal:
 
     # -- jobs --------------------------------------------------------------
     def create(self, *, job_id, worker, workspace, root, prompt, argv,
-               log_path, deadline_at, generation) -> None:
+               log_path, deadline_at, generation, launch_tag,
+               launch_generation) -> None:
+        """Persist the job *and* the launch it will be given, in one transaction.
+
+        ``launch_tag``/``launch_generation`` are generated before the spawn and
+        written here, so every launch has an authority that predates it: the
+        receipt is compared against these values during submission and on every
+        later recovery, instead of against whatever the receipt itself claims.
+        ``launch_generation`` is never updated afterwards, while ``generation``
+        keeps tracking the supervisor that currently owns the job.  Both may be
+        ``None`` only when loading a record that predates this column; no new
+        job is created that way.
+        """
         timestamp = utc_now()
         with self.db:
             self.db.execute(
                 """INSERT INTO jobs (job_id,worker,workspace,root,prompt,argv,state,
-                       log_path,deadline_at,generation,created_at,updated_at)
-                   VALUES (?,?,?,?,?,?,'queued',?,?,?,?,?)""",
+                       log_path,deadline_at,generation,launch_tag,
+                       launch_generation,created_at,updated_at)
+                   VALUES (?,?,?,?,?,?,'queued',?,?,?,?,?,?,?)""",
                 (job_id, worker, workspace, str(root), prompt, json.dumps(argv),
-                 str(log_path), deadline_at, generation, timestamp, timestamp),
+                 str(log_path), deadline_at, generation, launch_tag,
+                 launch_generation, timestamp, timestamp),
             )
-            self._event(job_id, "queued", timestamp, "accepted before launch")
+            self._event(
+                job_id, "queued", timestamp,
+                f"accepted before launch; expected launch tag {launch_tag!r}"
+                f" from generation {launch_generation!r}",
+            )
 
     def _event(self, job_id, state, timestamp, reason):
         self.db.execute(

@@ -29,6 +29,9 @@ One long-lived supervisor process per state directory:
   signalled or reported as running;
 - keeps a workspace quarantined when the worker exits but descendants are still
   active in its process group, and bounds every termination wait;
+- persists the **expected launch tag and the original launch generation** in the
+  same transaction that creates the `queued` row, so every launch is judged
+  against an authority that predates it rather than against the receipt itself;
 - records a **durable launch receipt** (`state_dir/receipts/<job_id>.json`) from
   the child, before the worker task executes, so a crash between the fork and the
   identity commit is decidable instead of ambiguous (see below).
@@ -111,11 +114,24 @@ worker:
 2. write `{version, job_id, pid, start_token, tag, generation, written_at}`;
 3. only then `execve` the real worker argv.
 
-The write is atomic and durable: the payload goes to a temporary file in the same
-directory, is `fsync`ed, renamed over the final name, and the directory is
-`fsync`ed. A reader sees either no file or a complete one, and a crash leaves at
-most a stray `.<name>.<pid>.tmp`. `execve` keeps the pid and the kernel start
-token, so the receipt describes the process that runs the worker task.
+Step 2 happens *after* the journal already holds the job's `launch_tag` and
+`launch_generation`, written in the same transaction as the `queued` row. Those
+two values, not the receipt, are the authority: submission and every later
+recovery compare the receipt against them, so a receipt cannot authenticate
+itself and a mismatched tag or generation is refused **even when the recorded
+process is genuinely alive**. `launch_generation` keeps naming the supervisor
+that ordered the launch; the `generation` column keeps tracking the supervisor
+that currently owns the job, so a launch stays verifiable across restarts.
+
+The write is atomic and durable: the full payload (short writes are looped, not
+assumed complete) goes to a temporary file in the same directory, is `fsync`ed,
+renamed over the final name, and the directory is `fsync`ed (plus the newly
+created `receipts/` parent when this launch created it). A reader sees either no
+file or a complete one, and a crash leaves at most a stray `.<name>.<pid>.tmp`.
+No failure is swallowed: a short write, a failed open or a directory that cannot
+be `fsync`ed removes what was written and exits `78`, so the worker task never
+executes on evidence a crash could revoke. `execve` keeps the pid and the kernel
+start token, so the receipt describes the process that runs the worker task.
 
 `submit` waits (bounded, `RECEIPT_WAIT = 5s`) for the receipt and then requires
 both the receipt and a live identity check (`pid` + start token + env tag) to
@@ -124,17 +140,22 @@ agree before the row becomes `running`. Recovery validates the receipt for every
 
 | Verdict | Cause | Result |
 |---|---|---|
-| `ok` | receipt parses and matches this job | `queued` + verified worker -> adopt as `running`; otherwise `unknown` |
-| `missing` | no file: the child never reached the write, so the worker task never ran | `unknown`, quarantined |
+| `ok` | receipt parses and agrees with this job's persisted launch tag and launch generation | `queued` + verified worker -> adopt as `running`; otherwise `unknown` |
+| `missing` | no file: the child never reached the write (or could not make it durable), so the worker task never ran | `unknown`, quarantined |
 | `corrupt` | truncated, empty, oversized, wrong version, bad fields | `unknown`, quarantined |
 | `stale` | recorded pid now belongs to a different process (pid reuse) | `unknown`, quarantined |
-| `mismatched` | receipt is for another job/tag/generation | `unknown`, quarantined |
+| `mismatched` | receipt is for another job, launch tag or generation - or the row has no persisted launch expectations at all | `unknown`, quarantined |
 
 Anything but `ok` is "identity uncertain": the workspace stays reserved, no
 signal is sent unless the *live* process still proves it is ours, and nothing is
 replayed. Rejected receipts that still parse are stored in the journal
 (`receipt_state`, `receipt`) as audit evidence, and `result` reports
-`launch_receipt: {state, durable}`.
+`launch_receipt: {state, durable}` plus the row's `launch_generation`.
+
+A journal written before P1.4b has no `launch_tag`/`launch_generation` on its
+rows (they migrate as NULL). Such a record cannot say which launch it ordered,
+so it is quarantined as unverifiable rather than adopted - a valid receipt on
+disk is not enough.
 
 ## Protocol (v1)
 
@@ -196,6 +217,11 @@ Real supervisor processes, real Unix sockets, real stub executables, real
 | `test_verified_identity_without_a_receipt_is_not_adopted` | adoption needs the receipt, not only a live identity |
 | `test_mismatched_receipt_is_not_adopted_even_when_the_identity_verifies` | a receipt from another launch is refused |
 | `test_adopted_launch_survives_a_second_restart_without_replay` | receipt-backed adoption keeps quarantine across restarts |
+| `test_directory_fsync_failure_never_executes_the_worker` | a receipt that is not durable is refused (exit 78) and the worker task never runs |
+| `test_partial_writes_are_completed_before_a_receipt_is_accepted` | short `os.write` calls still produce one complete receipt |
+| `test_adoption_across_generations_keeps_the_original_launch_identity` | the ordering generation survives three restarts; adoption rewrites only the current one |
+| `test_receipt_disagreeing_with_the_persisted_launch_is_not_adopted[tag|generation]` | a wrong launch tag or launch generation is refused while the process is alive |
+| `test_legacy_record_without_launch_expectations_is_quarantined` | rows without persisted launch identity are quarantined, not adopted |
 
 ## Deliberate limitations
 
@@ -215,6 +241,11 @@ Real supervisor processes, real Unix sockets, real stub executables, real
 - `submit` blocks for up to `RECEIPT_WAIT` (5s) waiting for the receipt. On a host
   slower than that the launch is refused, quarantined and left for an operator
   rather than adopted without evidence.
+- Receipt durability is enforced, not repaired: a filesystem that cannot `fsync`
+  a directory refuses every launch (exit `78`, job stays `queued` -> `unknown`).
+  There is no fallback that runs the worker without a durable receipt.
+- Rows created before P1.4b carry no launch tag or launch generation, so they can
+  never be adopted again: they wait for operator reconciliation.
 - Receipts are never pruned: one small `0600` file per launch stays in
   `state_dir/receipts/` as audit evidence, including for forgotten jobs.
 - A receipt proves *which* process was launched, not what it did: it carries no

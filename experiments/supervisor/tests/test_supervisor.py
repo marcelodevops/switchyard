@@ -78,7 +78,9 @@ def reconcile(harness, job_id: str, *, decision: str = "confirmed_stopped",
 
 
 def seed_jobs(harness, job_ids, *, root: Path, state: str | None = None,
-              reason: str = "seeded unresolved outcome") -> None:
+              reason: str = "seeded unresolved outcome",
+              launch_tag: str | None = "a" * 32,
+              launch_generation: str | None = "seeded-generation") -> None:
     """Write journal rows a real supervisor will find at startup."""
     logs = harness.state_dir / "logs"
     logs.mkdir(mode=0o700, exist_ok=True)
@@ -89,6 +91,7 @@ def seed_jobs(harness, job_ids, *, root: Path, state: str | None = None,
             job_id=job_id, worker="stub", workspace="w1", root=root,
             prompt=job_id, argv=stub_argv(), log_path=logs / f"{job_id}.log",
             deadline_at=time.time() + 60, generation="seeded-generation",
+            launch_tag=launch_tag, launch_generation=launch_generation,
         )
         if state is not None:
             journal.transition(job_id, state, reason=reason)
@@ -291,6 +294,8 @@ def test_pid_alone_does_not_establish_process_identity(
         job_id="forged-running", worker="stub", workspace="w1", root=root,
         prompt="forged", argv=stub_argv(), log_path=logs / "forged-running.log",
         deadline_at=time.time() + 60, generation="old-generation",
+        launch_tag="a-tag-this-process-never-had",
+        launch_generation="old-generation",
     )
     journal.transition(
         "forged-running", "running", pgid=os.getpid(), worker_pid=os.getpid(),
@@ -301,6 +306,7 @@ def test_pid_alone_does_not_establish_process_identity(
         job_id="forged-queued", worker="stub", workspace="w1", root=root,
         prompt="forged", argv=stub_argv(), log_path=logs / "forged-queued.log",
         deadline_at=time.time() + 60, generation="old-generation",
+        launch_tag="b" * 32, launch_generation="old-generation",
     )
     journal.close()
     harness.start()
@@ -892,6 +898,7 @@ def test_journal_write_failure_is_exposed_without_a_durable_state(
             prompt="volatile", argv=stub_argv(),
             log_path=harness.state_dir / "logs" / f"{job_id}.log",
             deadline_at=time.time() + 30, generation=supervisor.generation,
+            launch_tag="c" * 32, launch_generation=supervisor.generation,
         )
         supervisor._reserve(root, job_id)
 
