@@ -41,6 +41,7 @@ class OutputChunk:
     has_more: bool
     truncated: bool
     dropped_bytes: int
+    finalized: bool = False
 
 
 def validate_job_id(job_id: str) -> str:
@@ -207,6 +208,8 @@ class OutputStore:
         with self._job_lock(validate_job_id(job_id)):
             log_path = self.log_path(job_id)
             meta = self._read_meta(job_id)
+            if meta["finalized"]:
+                raise OutputValidationError("cannot append to finalized output stream")
             try:
                 fd = os.open(
                     log_path,
@@ -276,14 +279,11 @@ class OutputStore:
         *,
         offset: int = 0,
         limit: int | None = None,
-        finalized: bool = False,
     ) -> OutputChunk:
         """Read a bounded, UTF-8-aligned chunk from ``offset``."""
         validate_job_id(job_id)
         if type(offset) is not int or offset < 0:
             raise OutputValidationError("offset must be a non-negative integer")
-        if type(finalized) is not bool:
-            raise OutputValidationError("finalized must be a boolean")
         if limit is None:
             limit = self.default_read_bytes
         if type(limit) is not int or limit <= 0 or limit > self.max_read_bytes:
@@ -293,7 +293,7 @@ class OutputStore:
         with self._job_lock(job_id):
             log_path = self.log_path(job_id)
             meta = self._read_meta(job_id)
-            is_finalized = finalized or meta["finalized"]
+            is_finalized = meta["finalized"]
             try:
                 fd = os.open(log_path, os.O_RDONLY | _O_NOFOLLOW)
             except FileNotFoundError:
@@ -307,6 +307,7 @@ class OutputStore:
                     has_more=False,
                     truncated=meta["truncated"],
                     dropped_bytes=meta["dropped_bytes"],
+                    finalized=is_finalized,
                 )
             except OSError as exc:
                 raise OutputStorageError(f"cannot open output file for read: {exc}") from exc
@@ -342,4 +343,5 @@ class OutputStore:
             has_more=next_offset < total_bytes,
             truncated=meta["truncated"] or total_bytes > self.max_job_bytes,
             dropped_bytes=meta["dropped_bytes"],
+            finalized=is_finalized,
         )

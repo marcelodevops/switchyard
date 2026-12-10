@@ -501,15 +501,8 @@ class Supervisor:
         row = self.store.db.execute("SELECT * FROM jobs WHERE job_id=?", (job_id,)).fetchone()
         if row is None or row["forgotten"]:
             raise ProtocolError("unknown_job", "unknown job or invalid request")
-        if forget:
-            if row["state"] not in ("succeeded", "failed", "reconciled"):
-                raise ProtocolError("unresolved_job", "cannot forget an active or unresolved job")
-            try:
-                self.store.forget(job_id)
-            except (OSError, sqlite3.Error) as exc:
-                self.journal_healthy = False
-                raise ProtocolError("journal_unavailable", f"journal write failed: {exc}") from exc
-            self._release(Path(row["root"]), job_id)
+        if forget and row["state"] not in ("succeeded", "failed", "reconciled"):
+            raise ProtocolError("unresolved_job", "cannot forget an active or unresolved job")
         try:
             has_file = self.output_store.exists(job_id)
         except OutputValidationError as exc:
@@ -519,11 +512,8 @@ class Supervisor:
             raise ProtocolError("storage_unavailable", str(exc)) from exc
 
         if has_file or offset > 0 or limit is not None:
-            finalized = row["state"] not in ("queued", "running")
             try:
-                chunk = self.output_store.read(
-                    job_id, offset=offset, limit=limit, finalized=finalized
-                )
+                chunk = self.output_store.read(job_id, offset=offset, limit=limit)
             except OutputValidationError as exc:
                 raise ProtocolError("bad_request", str(exc)) from exc
             except OutputStorageError as exc:
@@ -535,6 +525,7 @@ class Supervisor:
             has_more = chunk.has_more
             truncated = bool(row["truncated"]) or chunk.truncated
             dropped_bytes = chunk.dropped_bytes
+            finalized = chunk.finalized
         else:
             output_text = row["output"]
             total_bytes = len(output_text.encode("utf-8"))
@@ -542,6 +533,15 @@ class Supervisor:
             has_more = False
             truncated = bool(row["truncated"])
             dropped_bytes = 0
+            finalized = False
+
+        if forget:
+            try:
+                self.store.forget(job_id)
+            except (OSError, sqlite3.Error) as exc:
+                self.journal_healthy = False
+                raise ProtocolError("journal_unavailable", f"journal write failed: {exc}") from exc
+            self._release(Path(row["root"]), job_id)
 
         return {
             "job_id": row["job_id"],
@@ -556,6 +556,7 @@ class Supervisor:
             "has_more": has_more,
             "truncated": truncated,
             "dropped_bytes": dropped_bytes,
+            "finalized": finalized,
             "quarantined": row["job_id"] in self._holders(Path(row["root"])),
             "reconciliation": self.store.reconciliation(job_id),
             "history": self.store.history(job_id),
