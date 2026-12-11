@@ -25,7 +25,7 @@ from switchyard.supervisor import (
     SupervisorUnavailable,
     load_config,
 )
-from switchyard.workspace_lock import WorkspaceLockStore
+from switchyard.workspace_lock import WorkspaceLockError, WorkspaceLockStore
 
 
 def _make_state_dir() -> Path:
@@ -373,5 +373,134 @@ def test_acknowledge_retry_never_releases_another_jobs_workspace_ownership(tmp_p
             assert lock_store.owner(workspace) is None
         finally:
             _stop_proc(proc, client)
+    finally:
+        shutil.rmtree(state_dir, ignore_errors=True)
+
+
+def test_interrupted_acknowledge_release_recovers_on_retry_and_restart_without_duplicates(
+    tmp_path: Path,
+) -> None:
+    """Interrupted release after acknowledge commits resumes safely on retry and supervisor restart."""
+    state_dir = _make_state_dir()
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    (workspace / ".git").mkdir()
+
+    worker_bin = _make_worker_script(tmp_path / "worker_rec.py", "print('done', flush=True)\n")
+    workers_cfg = _write_workers_toml(tmp_path / "workers.toml", worker_bin)
+    cfg_path = _write_supervisor_toml(state_dir, workspace, workers_cfg)
+    lock_store = WorkspaceLockStore()
+
+    try:
+        # Case A: Release fails after acknowledge commits -> retry resumes release and preserves timestamp.
+        sup = Supervisor(load_config(cfg_path))
+        try:
+            lock_store.acquire(
+                workspace, "job-ack-retry", state_dir=state_dir, state_db=state_dir / "dispatch.sqlite3", supervisor_generation="g1"
+            )
+            own = lock_store.owner(workspace)
+            assert own is not None
+            sup.store.create(
+                "job-ack-retry", "fake-agy", "w1", workspace.resolve(), "p",
+                workspace_id=own["workspace_id"],
+                workspace_lock_domain=own["lock_domain"],
+            )
+            sup.store.transition("job-ack-retry", "succeeded", "", False, "done")
+
+            with patch.object(sup.workspace_locks, "release", side_effect=WorkspaceLockError("disk hiccup")):
+                with pytest.raises(ProtocolError) as exc_rel:
+                    sup._acknowledge({"job_id": "job-ack-retry"})
+                assert exc_rel.value.code == "workspace_unavailable"
+
+            row_mid = sup.store.get("job-ack-retry")
+            assert row_mid is not None and row_mid["forgotten"] == 1
+            orig_ack_at = row_mid["acknowledged_at"]
+            assert orig_ack_at is not None
+            assert lock_store.owner(workspace) is not None
+
+            # Retry resumes release, preserves original acknowledged_at, and records 1 recovery audit.
+            resumed = sup._acknowledge({"job_id": "job-ack-retry"})
+            assert resumed["already_acknowledged"] is True
+            assert resumed["ownership_released"] is True
+            assert resumed["acknowledged_at"] == orig_ack_at
+            assert lock_store.owner(workspace) is None
+            assert len(sup.store.ownership_recoveries("job-ack-retry")) == 1
+
+            # Second retry after release is a no-op with no duplicate audit.
+            again = sup._acknowledge({"job_id": "job-ack-retry"})
+            assert again["already_acknowledged"] is True
+            assert again["ownership_released"] is False
+            assert again["acknowledged_at"] == orig_ack_at
+            assert len(sup.store.ownership_recoveries("job-ack-retry")) == 1
+
+            # Ownership replacement: if another job owns workspace, retrying old ack never releases it!
+            lock_store.acquire(
+                workspace, "job-replacement", state_dir=state_dir, state_db=state_dir / "dispatch.sqlite3", supervisor_generation="g1"
+            )
+            rep_retry = sup._acknowledge({"job_id": "job-ack-retry"})
+            assert rep_retry["already_acknowledged"] is True
+            assert rep_retry["ownership_released"] is False
+            assert lock_store.owner(workspace)["job_id"] == "job-replacement"
+            lock_store.release(workspace, "job-replacement", state_db=state_dir / "dispatch.sqlite3")
+        finally:
+            sup.close()
+
+        # Case B: Supervisor restart recovers stranded ownership for an already-acknowledged job.
+        sup2_prep = Supervisor(load_config(cfg_path))
+        try:
+            own2 = lock_store.acquire(
+                workspace, "job-ack-restart", state_dir=state_dir, state_db=state_dir / "dispatch.sqlite3", supervisor_generation="g2"
+            )
+            sup2_prep.store.create(
+                "job-ack-restart", "fake-agy", "w1", workspace.resolve(), "p",
+                workspace_id=own2.workspace_id,
+                workspace_lock_domain=own2.lock_domain,
+            )
+            sup2_prep.store.transition("job-ack-restart", "succeeded", "", False, "done")
+            with patch.object(sup2_prep.workspace_locks, "release", side_effect=WorkspaceLockError("crash window")):
+                with pytest.raises(ProtocolError):
+                    sup2_prep._acknowledge({"job_id": "job-ack-restart"})
+            assert lock_store.owner(workspace) is not None
+            orig_ts2 = sup2_prep.store.get("job-ack-restart")["acknowledged_at"]
+        finally:
+            sup2_prep.close()
+
+        sup2_restart = Supervisor(load_config(cfg_path))
+        try:
+            assert lock_store.owner(workspace) is None
+            assert sup2_restart.store.get("job-ack-restart")["acknowledged_at"] == orig_ts2
+            assert len(sup2_restart.store.ownership_recoveries("job-ack-restart")) == 1
+        finally:
+            sup2_restart.close()
+    finally:
+        shutil.rmtree(state_dir, ignore_errors=True)
+
+
+def test_legacy_result_forget_does_not_hide_job_if_response_construction_fails(
+    tmp_path: Path,
+) -> None:
+    """result(forget=True) must not mark a job forgotten if building/validating the response fails."""
+    state_dir = _make_state_dir()
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    (workspace / ".git").mkdir()
+
+    worker_bin = _make_worker_script(tmp_path / "worker_res.py", "print('ok', flush=True)\n")
+    workers_cfg = _write_workers_toml(tmp_path / "workers.toml", worker_bin)
+    cfg_path = _write_supervisor_toml(state_dir, workspace, workers_cfg)
+
+    try:
+        sup = Supervisor(load_config(cfg_path))
+        try:
+            sup.store.create("job-late-err", "fake-agy", "w1", workspace.resolve(), "p")
+            sup.store.transition("job-late-err", "succeeded", "ok\n", False, "done")
+            with patch.object(sup.store, "history", side_effect=sqlite3.OperationalError("late read error")):
+                with pytest.raises(sqlite3.OperationalError):
+                    sup._result({"job_id": "job-late-err", "forget": True})
+            row = sup.store.get("job-late-err")
+            assert row is not None and row["forgotten"] == 0
+            assert [r["job_id"] for r in sup.store.visible()] == ["job-late-err"]
+        finally:
+            sup.close()
     finally:
         shutil.rmtree(state_dir, ignore_errors=True)
