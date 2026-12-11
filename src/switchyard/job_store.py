@@ -32,6 +32,7 @@ MIGRATIONS = (
     ("collector_state", "TEXT"),
     ("workspace_id", "TEXT"),
     ("workspace_lock_domain", "TEXT"),
+    ("acknowledged_at", "TEXT"),
 )
 
 
@@ -96,7 +97,8 @@ class JobStore:
                     receipt TEXT, receipt_state TEXT, exit_code INTEGER,
                     idempotency_key TEXT, request_fingerprint TEXT,
                     collector_pid INTEGER, collector_start TEXT, collector_state TEXT,
-                    workspace_id TEXT, workspace_lock_domain TEXT
+                    workspace_id TEXT, workspace_lock_domain TEXT,
+                    acknowledged_at TEXT
                 );
                 CREATE TABLE IF NOT EXISTS transitions (
                     seq INTEGER PRIMARY KEY, job_id TEXT NOT NULL,
@@ -419,12 +421,50 @@ class JobStore:
                 "SELECT state,timestamp,reason FROM transitions WHERE job_id=? ORDER BY seq", (job_id,)
             )]
 
-    def forget(self, job_id):
-        # Preserve the historical record; remove it from normal polling/listing.
+    def acknowledge(self, job_id: str) -> dict:
+        """Durably acknowledge a terminal or reconciled job without deleting evidence."""
+        timestamp = now()
         with self._tx_lock:
             self._require_open()
             with self.db:
-                self.db.execute("UPDATE jobs SET forgotten=1 WHERE job_id=?", (job_id,))
+                row = self.db.execute(
+                    "SELECT job_id, state, forgotten, acknowledged_at FROM jobs WHERE job_id=?",
+                    (job_id,),
+                ).fetchone()
+                if row is None:
+                    raise ValueError(f"unknown job: {job_id}")
+                if row["state"] not in ("succeeded", "failed", "reconciled"):
+                    raise ValueError(f"cannot acknowledge job in state {row['state']!r}")
+                if row["forgotten"]:
+                    return {
+                        "job_id": job_id,
+                        "state": row["state"],
+                        "forgotten": True,
+                        "already_acknowledged": True,
+                        "acknowledged_at": row["acknowledged_at"],
+                    }
+                self.db.execute(
+                    "UPDATE jobs SET forgotten=1, acknowledged_at=? WHERE job_id=? AND forgotten=0",
+                    (timestamp, job_id),
+                )
+                return {
+                    "job_id": job_id,
+                    "state": row["state"],
+                    "forgotten": True,
+                    "already_acknowledged": False,
+                    "acknowledged_at": timestamp,
+                }
+
+    def forget(self, job_id):
+        # Preserve the historical record; remove it from normal polling/listing.
+        timestamp = now()
+        with self._tx_lock:
+            self._require_open()
+            with self.db:
+                self.db.execute(
+                    "UPDATE jobs SET forgotten=1, acknowledged_at=COALESCE(acknowledged_at, ?) WHERE job_id=?",
+                    (timestamp, job_id),
+                )
 
     def reconcile(
         self,
