@@ -22,3 +22,7 @@ jobs:
         env:
           PYTHONPATH: .
         run: pytest experiments/supervisor/tests -v
+      - name: Run crash-independent output prototype tests
+        env:
+          PYTHONPATH: .
+        run: pytest experiments/crash_independent_output/tests -v
