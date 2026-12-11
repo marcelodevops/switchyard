@@ -367,6 +367,12 @@ class JobStore:
             self._require_open()
             return self.db.execute("SELECT * FROM jobs WHERE forgotten=0 ORDER BY created_at").fetchall()
 
+    def get(self, job_id: str) -> dict | None:
+        with self._tx_lock:
+            self._require_open()
+            row = self.db.execute("SELECT * FROM jobs WHERE job_id=?", (job_id,)).fetchone()
+            return dict(row) if row is not None else None
+
     def history(self, job_id):
         with self._tx_lock:
             self._require_open()

@@ -58,6 +58,15 @@ def require_str(args: dict, key: str, *, max_bytes: int | None = None) -> str:
     return value
 
 
+def require_optional_str(args: dict, key: str) -> str | None:
+    if key not in args or args[key] is None:
+        return None
+    value = args[key]
+    if not isinstance(value, str):
+        raise ProtocolError("bad_request", f"{key} must be a string")
+    return value
+
+
 def require_bool(args: dict, key: str, default: bool = False) -> bool:
     value = args.get(key, default)
     if type(value) is not bool:
