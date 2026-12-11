@@ -642,10 +642,12 @@ class Supervisor:
                 self.reservations.pop(canonical, None)
         self.workspace_locks.release(canonical, job_id, state_db=self.config.state_db)
 
-    def _holders(self, root: Path) -> frozenset[str]:
+    def _holders(self, root: Path, *, expected_lock_domain: str | None = None) -> frozenset[str]:
         canonical = Path(root).expanduser().resolve(strict=False)
         owners = set(self.reservations.get(canonical, ()))
-        ext_owner = self.workspace_locks.owner(canonical)
+        if (not canonical.exists() or not (canonical / ".git").exists()) and expected_lock_domain is None:
+            return frozenset(owners)
+        ext_owner = self.workspace_locks.owner(canonical, expected_lock_domain=expected_lock_domain)
         if ext_owner is not None:
             for jid in ext_owner.get("job_ids") or [ext_owner["job_id"]]:
                 if isinstance(jid, str) and jid:
@@ -830,6 +832,14 @@ class Supervisor:
         jobs = []
         for row in self.store.visible():
             effective_state, state_persisted, last_durable_state = self._effective_job_state(row)
+            expected_domain = row["workspace_lock_domain"] if "workspace_lock_domain" in row.keys() else None
+            try:
+                quarantined = row["job_id"] in self._holders(
+                    Path(row["root"]),
+                    expected_lock_domain=expected_domain if (Path(row["root"]) / ".git").exists() else None,
+                )
+            except WorkspaceLockError:
+                quarantined = True
             jobs.append({
                 "job_id": row["job_id"],
                 "worker": row["worker"],
@@ -837,7 +847,7 @@ class Supervisor:
                 "state": effective_state,
                 "state_persisted": state_persisted,
                 "last_durable_state": last_durable_state,
-                "quarantined": row["job_id"] in self._holders(Path(row["root"])),
+                "quarantined": quarantined,
                 "created_at": row["created_at"],
                 "updated_at": row["updated_at"],
             })
@@ -1705,7 +1715,11 @@ class Supervisor:
             or (historical_collector_state == "ready" and collector_alive is False)
         )
         try:
-            quarantined = row["job_id"] in self._holders(Path(row["root"]))
+            expected_domain = row["workspace_lock_domain"] if "workspace_lock_domain" in row.keys() else None
+            quarantined = row["job_id"] in self._holders(
+                Path(row["root"]),
+                expected_lock_domain=expected_domain if (Path(row["root"]) / ".git").exists() else None,
+            )
         except WorkspaceLockError:
             quarantined = True
 
