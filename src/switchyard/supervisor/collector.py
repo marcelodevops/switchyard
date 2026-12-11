@@ -10,10 +10,15 @@ Output is finalized only upon confirmed pipe EOF (all writers closed).
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
+import errno
 import fcntl
+import hashlib
+import hmac
 import json
 import os
 from pathlib import Path
+import stat
 import sys
 import time
 
@@ -56,54 +61,160 @@ def collector_record_path(log_dir: Path, job_id: str) -> Path:
     return Path(log_dir) / f"{job_id}.collector.json"
 
 
+def collector_commit_path(log_dir: Path, job_id: str) -> Path:
+    validate_job_id(job_id)
+    return Path(log_dir) / f"{job_id}.collector.json.commit"
+
+
+def collector_publish_lock_path(log_dir: Path, job_id: str) -> Path:
+    validate_job_id(job_id)
+    return Path(log_dir) / f"{job_id}.collector.publish.lock"
+
+
 def collector_lock_path(log_dir: Path, job_id: str) -> Path:
     validate_job_id(job_id)
     return Path(log_dir) / f"{job_id}.collector.lock"
 
 
-def read_collector_record(log_dir: Path, job_id: str) -> dict | None:
-    path = collector_record_path(log_dir, job_id)
+@contextmanager
+def _publish_lock(log_dir: Path, job_id: str, *, exclusive: bool, timeout: float):
+    directory = Path(log_dir)
+    if os.path.islink(directory):
+        raise OutputValidationError("output directory must not be a symlink")
+    lock_file = collector_publish_lock_path(directory, job_id)
+    if os.path.islink(lock_file):
+        raise OutputValidationError("collector publish lock must not be a symlink")
+    fd = os.open(lock_file, os.O_CREAT | os.O_RDWR | _O_NOFOLLOW, 0o600)
+    mode = fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH
+    deadline = time.monotonic() + timeout
+    try:
+        while True:
+            try:
+                fcntl.flock(fd, mode | fcntl.LOCK_NB)
+                break
+            except OSError as exc:
+                if exc.errno not in (errno.EACCES, errno.EAGAIN):
+                    raise OutputStorageError(f"cannot lock collector record: {exc}") from exc
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("collector publish lock timed out") from exc
+                time.sleep(0.002)
+        yield
+    finally:
+        os.close(fd)
+
+
+def _read_regular_bytes(path: Path) -> bytes | None:
     try:
         fd = os.open(path, os.O_RDONLY | _O_NOFOLLOW)
-    except FileNotFoundError:
-        return None
-    except OSError:
+    except (FileNotFoundError, OSError):
         return None
     try:
-        with os.fdopen(fd, "r", encoding="utf-8") as stream:
-            data = json.load(stream)
-        return data if isinstance(data, dict) else None
-    except (OSError, json.JSONDecodeError, ValueError):
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or (st.st_mode & 0o077):
+            return None
+        chunks: list[bytes] = []
+        while True:
+            chunk = os.read(fd, 8192)
+            if not chunk:
+                break
+            chunks.append(chunk)
+        return b"".join(chunks)
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+
+
+def read_collector_record(
+    log_dir: Path,
+    job_id: str,
+    *,
+    require_confirmed: bool = True,
+) -> dict | None:
+    path = collector_record_path(log_dir, job_id)
+    if not path.exists():
+        return None
+    try:
+        with _publish_lock(log_dir, job_id, exclusive=False, timeout=0.05):
+            raw = _read_regular_bytes(path)
+            if raw is None:
+                return None
+            if require_confirmed:
+                commit_raw = _read_regular_bytes(collector_commit_path(log_dir, job_id))
+                if commit_raw is None:
+                    return None
+                try:
+                    expected_digest = commit_raw.decode("ascii").strip()
+                except UnicodeDecodeError:
+                    return None
+                actual_digest = hashlib.sha256(raw).hexdigest()
+                if not expected_digest or not hmac.compare_digest(expected_digest, actual_digest):
+                    return None
+            data = json.loads(raw.decode("utf-8"))
+            return data if isinstance(data, dict) else None
+    except (TimeoutError, OSError, OutputStorageError, OutputValidationError, json.JSONDecodeError, ValueError):
         return None
 
 
 def _fsync_dir(path: Path) -> None:
-    fd = os.open(path, os.O_RDONLY)
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+    fd = os.open(path, flags)
     try:
         os.fsync(fd)
     finally:
         os.close(fd)
+
+
+def _unlink_quietly(path: Path) -> None:
+    try:
+        path.unlink()
+    except OSError:
+        pass
+
+
+def _write_durably(path: Path, payload: bytes) -> None:
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    try:
+        fd = os.open(tmp, os.O_CREAT | os.O_WRONLY | os.O_TRUNC | _O_NOFOLLOW, 0o600)
+        try:
+            view = memoryview(payload)
+            while view:
+                written = os.write(fd, view)
+                if written <= 0:
+                    raise OSError("short write")
+                view = view[written:]
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.replace(tmp, path)
+    except BaseException:
+        _unlink_quietly(tmp)
+        raise
 
 
 def _write_collector_record(log_dir: Path, job_id: str, payload: dict) -> None:
-    path = collector_record_path(log_dir, job_id)
-    tmp = Path(log_dir) / f".{job_id}.collector.{os.getpid()}.tmp"
+    directory = Path(log_dir)
+    path = collector_record_path(directory, job_id)
+    commit = collector_commit_path(directory, job_id)
     encoded = (json.dumps(payload, sort_keys=True) + "\n").encode("utf-8")
-    fd = os.open(tmp, os.O_CREAT | os.O_WRONLY | os.O_TRUNC | _O_NOFOLLOW, 0o600)
-    try:
-        os.write(fd, encoded)
-        os.fsync(fd)
-    finally:
-        os.close(fd)
-    os.replace(tmp, path)
-    _fsync_dir(Path(log_dir))
+    digest = hashlib.sha256(encoded).hexdigest()
+    with _publish_lock(directory, job_id, exclusive=True, timeout=2.0):
+        _unlink_quietly(commit)
+        _write_durably(path, encoded)
+        try:
+            _fsync_dir(directory)
+            _write_durably(commit, (digest + "\n").encode("ascii"))
+            _fsync_dir(directory)
+        except BaseException:
+            _unlink_quietly(commit)
+            raise
 
 
 def collect(log_dir: Path, job_id: str, max_bytes: int) -> int:
     validate_job_id(job_id)
     if type(max_bytes) is not int or max_bytes <= 0:
         raise ValueError("max_bytes must be a positive integer")
-    store = OutputStore(log_dir, max_job_bytes=max_bytes)
+    store = OutputStore(log_dir, max_job_bytes=max_bytes, strict_utf8=True)
     lock_path = collector_lock_path(log_dir, job_id)
     lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | _O_NOFOLLOW, 0o600)
     try:

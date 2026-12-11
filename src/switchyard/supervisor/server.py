@@ -822,7 +822,9 @@ class Supervisor:
         while True:
             if collector_proc.poll() is not None:
                 return None
-            rec = collector.read_collector_record(self.output_store.output_dir, job_id)
+            rec = collector.read_collector_record(
+                self.output_store.output_dir, job_id, require_confirmed=True
+            )
             if (
                 rec is not None
                 and rec.get("status") == "ready"
@@ -1256,10 +1258,46 @@ class Supervisor:
         collector_proc: subprocess.Popen,
     ) -> None:
         try:
+            collector_death_handled = False
             while True:
                 exit_code = popen.poll()
                 if exit_code is not None:
                     break
+                if not collector_death_handled:
+                    c_exit = collector_proc.poll()
+                    if c_exit is not None:
+                        c_rec = collector.read_collector_record(
+                            self.output_store.output_dir, job_id, require_confirmed=True
+                        )
+                        c_status = (c_rec or {}).get("status")
+                        try:
+                            meta_now = await asyncio.to_thread(self.output_store.metadata, job_id)
+                        except OutputStorageError:
+                            meta_now = None
+                        if (
+                            c_exit != collector.EXIT_OK
+                            or c_status != "exited_ok"
+                            or meta_now is None
+                            or not meta_now["finalized"]
+                        ):
+                            collector_death_handled = True
+                            self.output_healthy = False
+                            self._output_failures.add(job_id)
+                            current = self.store.get(job_id)
+                            if current is None or current["state"] not in UNRESOLVED_STATES:
+                                self._persist_transition(
+                                    job_id,
+                                    "unknown",
+                                    "",
+                                    False,
+                                    f"output collector died unexpectedly (code {c_exit}) while"
+                                    " worker was active; output incomplete and workspace quarantined",
+                                    collector_state=(
+                                        c_status
+                                        if c_status in ("storage_failed", "failed")
+                                        else "dead"
+                                    ),
+                                )
                 await asyncio.sleep(0.02)
 
             collector_deadline = time.monotonic() + 2.0
@@ -1424,6 +1462,7 @@ class Supervisor:
                 has_more = chunk.has_more
                 truncated = bool(row["truncated"]) or chunk.truncated
                 dropped_bytes = chunk.dropped_bytes
+                invalid_utf8_bytes = chunk.invalid_utf8_bytes
                 finalized = chunk.finalized
             except OutputValidationError as exc:
                 raise ProtocolError("bad_request", str(exc)) from exc
@@ -1438,6 +1477,7 @@ class Supervisor:
                 has_more = False
                 truncated = bool(row["truncated"])
                 dropped_bytes = 0
+                invalid_utf8_bytes = 0
                 finalized = False
         else:
             output_text = row["output"]
@@ -1446,6 +1486,7 @@ class Supervisor:
             has_more = False
             truncated = bool(row["truncated"])
             dropped_bytes = 0
+            invalid_utf8_bytes = 0
             finalized = False
 
         if forget:
@@ -1488,11 +1529,43 @@ class Supervisor:
 
         historical_state = row["receipt_state"]
         effective_state, state_persisted, last_durable_state = self._effective_job_state(row)
-        c_rec = collector.read_collector_record(self.output_store.output_dir, job_id)
-        collector_state = c_rec.get("status") if c_rec is not None else row["collector_state"]
+        c_rec = collector.read_collector_record(
+            self.output_store.output_dir, job_id, require_confirmed=True
+        )
+        historical_collector_state = (
+            c_rec.get("status") if c_rec is not None else None
+        ) or row["collector_state"]
+        c_pid = row["collector_pid"] if row["collector_pid"] is not None else (
+            c_rec.get("collector_pid") if c_rec is not None else None
+        )
+        c_start = row["collector_start"] if row["collector_start"] is not None else (
+            c_rec.get("collector_start_token") if c_rec is not None else None
+        )
+        if c_pid is None or not c_start:
+            collector_alive: bool | str = (
+                False
+                if historical_collector_state in ("spawn_failed", "failed", "exited_ok", "storage_failed", "dead")
+                else "unknown"
+            )
+        elif not identity.ProcessIdentity(c_pid, c_start).is_running():
+            collector_alive = False
+        else:
+            observed_c_token = identity.start_token(c_pid)
+            if observed_c_token is None:
+                collector_alive = "unknown"
+            elif observed_c_token != c_start:
+                collector_alive = False
+            else:
+                collector_alive = True
+        collector_ready = bool(historical_collector_state == "ready" and collector_alive is True)
+        if historical_collector_state == "ready" and collector_alive is False:
+            current_collector_state = "dead"
+        else:
+            current_collector_state = historical_collector_state
         output_incomplete = (
             (job_id in self._output_failures)
-            or (collector_state in ("storage_failed", "failed", "spawn_failed"))
+            or (current_collector_state in ("storage_failed", "failed", "spawn_failed", "dead"))
+            or (historical_collector_state == "ready" and collector_alive is False)
         )
 
         return {
@@ -1509,6 +1582,7 @@ class Supervisor:
             "has_more": has_more,
             "truncated": truncated,
             "dropped_bytes": dropped_bytes,
+            "invalid_utf8_bytes": invalid_utf8_bytes,
             "finalized": finalized,
             "output_incomplete": output_incomplete,
             "quarantined": row["job_id"] in self._holders(Path(row["root"])),
@@ -1517,9 +1591,12 @@ class Supervisor:
             "worker_alive": worker_alive,
             "identity_verified": identity_verified,
             "collector": {
-                "pid": row["collector_pid"],
-                "start_token": row["collector_start"],
-                "state": collector_state,
+                "pid": c_pid,
+                "start_token": c_start,
+                "state": current_collector_state,
+                "historical_state": historical_collector_state,
+                "alive": collector_alive,
+                "ready": collector_ready,
             },
             "launch_receipt": {
                 "state": verdict.state,
