@@ -116,6 +116,10 @@ class SupervisorClient:
             args["limit"] = limit
         return self.request("result", args, timeout=timeout)
 
+    def acknowledge(self, job_id: str, *, timeout: float = 5.0) -> dict:
+        """Durably acknowledge a terminal or reconciled job (safely retryable)."""
+        return self.request("acknowledge", {"job_id": job_id}, timeout=timeout)
+
     def stop(self, *, timeout: float = 5.0) -> dict:
         return self.request("stop", timeout=timeout)
 
