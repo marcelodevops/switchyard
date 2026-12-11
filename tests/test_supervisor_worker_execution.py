@@ -655,7 +655,7 @@ def test_supervisor_crash_closes_stdout_pipe_and_exposes_uncaptured_output_limit
         # Signal worker to attempt post-crash write -> receives BrokenPipeError (uncaptured).
         post_crash_gate.write_text("go", encoding="utf-8")
         deadline = time.monotonic() + 5.0
-        while not epipe_marker.exists() and time.monotonic() < deadline:
+        while (not epipe_marker.exists() or epipe_marker.read_text() != "epipe") and time.monotonic() < deadline:
             time.sleep(0.02)
         assert epipe_marker.read_text() == "epipe"
 
