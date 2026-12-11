@@ -1,0 +1,445 @@
+"""Real multi-process integration tests for P2.2a cross-supervisor workspace ownership."""
+from __future__ import annotations
+
+from concurrent.futures import ThreadPoolExecutor
+import os
+from pathlib import Path
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+import pytest
+
+from switchyard.reconcile_cli import reconcile_job
+from switchyard.supervisor import (
+    ProtocolError,
+    SupervisorClient,
+    SupervisorUnavailable,
+    load_config,
+)
+from switchyard.workspace_lock import WorkspaceLockError, WorkspaceLockStore
+
+
+def _make_state_dir() -> Path:
+    return Path(tempfile.mkdtemp(prefix="sy-ws-", dir="/tmp")).resolve()
+
+
+def _make_worker_script(path: Path, body: str) -> Path:
+    path.write_text(f"#!{sys.executable}\n{body}\n", encoding="utf-8")
+    os.chmod(path, 0o755)
+    return path
+
+
+def _write_workers_toml(path: Path, worker_bin: Path) -> Path:
+    path.write_text(
+        "[[workers]]\n"
+        'name = "fake-agy"\n'
+        'kind = "agy"\n'
+        'bin_path = "' + str(worker_bin).replace("\\", "\\\\") + '"\n'
+        'capabilities = ["code"]\n'
+        "timeout = 10\n",
+        encoding="utf-8",
+    )
+    return path
+
+
+def _write_supervisor_toml(
+    state_dir: Path,
+    workspaces: dict[str, Path],
+    workers_cfg: Path,
+    lock_dir: Path,
+) -> Path:
+    cfg = state_dir / "supervisor.toml"
+    ws_lines = "\n".join(
+        f'{alias} = "{str(path).replace(chr(92), chr(92) * 2)}"'
+        for alias, path in workspaces.items()
+    )
+    cfg.write_text(
+        "[supervisor]\n"
+        f'state_dir = "{state_dir}"\n'
+        f'state_db = "{state_dir / "dispatch.sqlite3"}"\n'
+        f'socket = "{state_dir / "supervisor.sock"}"\n'
+        f'workers_config = "{workers_cfg}"\n'
+        f'workspace_lock_dir = "{lock_dir}"\n'
+        "heartbeat_interval = 0.05\n"
+        "max_jobs = 16\n"
+        "\n"
+        "[workspaces]\n"
+        f"{ws_lines}\n",
+        encoding="utf-8",
+    )
+    return cfg
+
+
+def _start_supervisor_proc(cfg_path: Path, state_dir: Path) -> tuple[subprocess.Popen, SupervisorClient]:
+    proc = subprocess.Popen(
+        [sys.executable, "-m", "switchyard.supervisor.server", "run", "--config", str(cfg_path)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    cfg = load_config(cfg_path)
+    client = SupervisorClient(cfg.socket_path, state_dir)
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        if proc.poll() is not None:
+            out, err = proc.communicate(timeout=2)
+            raise RuntimeError(f"supervisor exited early ({proc.returncode}): {out}\n{err}")
+        try:
+            client.ping()
+            return proc, client
+        except SupervisorUnavailable:
+            time.sleep(0.02)
+    proc.kill()
+    proc.wait(timeout=5)
+    raise RuntimeError("supervisor did not become ready")
+
+
+def _stop_proc(proc: subprocess.Popen, client: SupervisorClient) -> None:
+    if proc.poll() is None:
+        try:
+            client.stop()
+        except (SupervisorUnavailable, ProtocolError):
+            pass
+    try:
+        proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait(timeout=5)
+
+
+def test_two_supervisors_exclude_same_worktree_and_release_after_completion(tmp_path: Path) -> None:
+    """Two supervisors with different state dirs cannot overlap on one worktree until completion."""
+    state_a = _make_state_dir()
+    state_b = _make_state_dir()
+    lock_dir = tmp_path / "ws-locks"
+    lock_dir.mkdir(mode=0o700)
+    worktree = tmp_path / "wt1"
+    worktree.mkdir()
+    (worktree / ".git").mkdir()
+
+    gate = tmp_path / "release.gate"
+    worker_bin = _make_worker_script(
+        tmp_path / "worker.py",
+        "import pathlib, sys, time\n"
+        "sys.stdout.write('started\\n')\n"
+        "sys.stdout.flush()\n"
+        f"while not pathlib.Path({str(gate)!r}).exists():\n"
+        "    time.sleep(0.02)\n",
+    )
+    workers_cfg = _write_workers_toml(tmp_path / "workers.toml", worker_bin)
+    cfg_a = _write_supervisor_toml(state_a, {"w1": worktree}, workers_cfg, lock_dir)
+    cfg_b = _write_supervisor_toml(state_b, {"w1": worktree}, workers_cfg, lock_dir)
+
+    try:
+        proc_a, client_a = _start_supervisor_proc(cfg_a, state_a)
+        proc_b, client_b = _start_supervisor_proc(cfg_b, state_b)
+        try:
+            sub_a = client_a.submit("fake-agy", "w1", "job-a")
+            with pytest.raises(ProtocolError) as exc_b:
+                client_b.submit("fake-agy", "w1", "job-b")
+            assert exc_b.value.code == "workspace_busy"
+
+            gate.write_text("go")
+            res_a = client_a.wait(sub_a["job_id"], timeout_seconds=5.0)
+            assert res_a["state"] == "succeeded"
+
+            sub_b = client_b.submit("fake-agy", "w1", "job-b-after")
+            res_b = client_b.wait(sub_b["job_id"], timeout_seconds=5.0)
+            assert res_b["state"] == "succeeded"
+        finally:
+            _stop_proc(proc_b, client_b)
+            _stop_proc(proc_a, client_a)
+    finally:
+        shutil.rmtree(state_a, ignore_errors=True)
+        shutil.rmtree(state_b, ignore_errors=True)
+
+
+def test_concurrent_cross_supervisor_submissions_allow_only_one(tmp_path: Path) -> None:
+    """Concurrent submissions from two supervisors allow at most one owner."""
+    state_a = _make_state_dir()
+    state_b = _make_state_dir()
+    lock_dir = tmp_path / "ws-locks"
+    lock_dir.mkdir(mode=0o700)
+    worktree = tmp_path / "wt_race"
+    worktree.mkdir()
+    (worktree / ".git").mkdir()
+
+    run_count = tmp_path / "runs.txt"
+    worker_bin = _make_worker_script(
+        tmp_path / "worker_race.py",
+        "import pathlib, time\n"
+        f"with open({str(run_count)!r}, 'a') as f:\n"
+        "    f.write('1\\n')\n"
+        "time.sleep(0.25)\n",
+    )
+    workers_cfg = _write_workers_toml(tmp_path / "workers.toml", worker_bin)
+    cfg_a = _write_supervisor_toml(state_a, {"w1": worktree}, workers_cfg, lock_dir)
+    cfg_b = _write_supervisor_toml(state_b, {"w1": worktree}, workers_cfg, lock_dir)
+
+    try:
+        proc_a, client_a = _start_supervisor_proc(cfg_a, state_a)
+        proc_b, client_b = _start_supervisor_proc(cfg_b, state_b)
+        try:
+            barrier = threading.Barrier(2)
+
+            def _submit(client: SupervisorClient, prompt: str):
+                barrier.wait(timeout=5.0)
+                return client.submit("fake-agy", "w1", prompt)
+
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                fut_a = pool.submit(_submit, client_a, "race-a")
+                fut_b = pool.submit(_submit, client_b, "race-b")
+                outcomes = []
+                for client, fut in ((client_a, fut_a), (client_b, fut_b)):
+                    try:
+                        outcomes.append(("ok", client, fut.result()))
+                    except ProtocolError as exc:
+                        outcomes.append(("err", client, exc.code))
+
+            ok_items = [o for o in outcomes if o[0] == "ok"]
+            err_items = [o for o in outcomes if o[0] == "err"]
+            assert len(ok_items) == 1
+            assert len(err_items) == 1
+            assert err_items[0][2] == "workspace_busy"
+
+            _, winner_client, winner_sub = ok_items[0]
+            res = winner_client.wait(winner_sub["job_id"], timeout_seconds=5.0)
+            assert res["state"] == "succeeded"
+            assert run_count.read_text(encoding="utf-8").splitlines() == ["1"]
+        finally:
+            _stop_proc(proc_b, client_b)
+            _stop_proc(proc_a, client_a)
+    finally:
+        shutil.rmtree(state_a, ignore_errors=True)
+        shutil.rmtree(state_b, ignore_errors=True)
+
+
+def test_aliases_and_symlinks_cannot_bypass_workspace_lock(tmp_path: Path) -> None:
+    """Different workspace aliases and symlinks pointing to the same worktree share one lock."""
+    state_a = _make_state_dir()
+    state_b = _make_state_dir()
+    lock_dir = tmp_path / "ws-locks"
+    lock_dir.mkdir(mode=0o700)
+    real_wt = tmp_path / "real_wt"
+    real_wt.mkdir()
+    (real_wt / ".git").mkdir()
+    symlink_wt = tmp_path / "alias_symlink_wt"
+    symlink_wt.symlink_to(real_wt)
+
+    gate = tmp_path / "sym.gate"
+    worker_bin = _make_worker_script(
+        tmp_path / "worker_sym.py",
+        "import pathlib, time\n"
+        f"while not pathlib.Path({str(gate)!r}).exists():\n"
+        "    time.sleep(0.02)\n",
+    )
+    workers_cfg = _write_workers_toml(tmp_path / "workers.toml", worker_bin)
+    cfg_a = _write_supervisor_toml(state_a, {"alpha": real_wt}, workers_cfg, lock_dir)
+    cfg_b = _write_supervisor_toml(state_b, {"beta": symlink_wt}, workers_cfg, lock_dir)
+
+    try:
+        proc_a, client_a = _start_supervisor_proc(cfg_a, state_a)
+        proc_b, client_b = _start_supervisor_proc(cfg_b, state_b)
+        try:
+            sub_a = client_a.submit("fake-agy", "alpha", "via real")
+            with pytest.raises(ProtocolError) as exc_b:
+                client_b.submit("fake-agy", "beta", "via symlink")
+            assert exc_b.value.code == "workspace_busy"
+            gate.write_text("done")
+            assert client_a.wait(sub_a["job_id"], timeout_seconds=5.0)["state"] == "succeeded"
+        finally:
+            _stop_proc(proc_b, client_b)
+            _stop_proc(proc_a, client_a)
+    finally:
+        shutil.rmtree(state_a, ignore_errors=True)
+        shutil.rmtree(state_b, ignore_errors=True)
+
+
+def test_independent_git_worktrees_execute_concurrently(tmp_path: Path) -> None:
+    """Two supervisors targeting distinct Git worktrees execute concurrently without blocking."""
+    state_a = _make_state_dir()
+    state_b = _make_state_dir()
+    lock_dir = tmp_path / "ws-locks"
+    lock_dir.mkdir(mode=0o700)
+    wt1 = tmp_path / "wt1"
+    wt2 = tmp_path / "wt2"
+    wt1.mkdir()
+    wt2.mkdir()
+    (wt1 / ".git").mkdir()
+    # Simulate git worktree where .git is a file pointing to gitdir.
+    (wt2 / ".git").write_text("gitdir: ../wt1/.git/worktrees/wt2\n", encoding="utf-8")
+
+    started_1 = tmp_path / "s1"
+    started_2 = tmp_path / "s2"
+    worker_bin = _make_worker_script(
+        tmp_path / "worker_parallel.py",
+        "import os, pathlib, sys, time\n"
+        "cwd = pathlib.Path.cwd().name\n"
+        f"base = pathlib.Path({str(tmp_path)!r})\n"
+        "if cwd == 'wt1':\n"
+        f"    pathlib.Path({str(started_1)!r}).write_text('1')\n"
+        f"    deadline = time.monotonic() + 3.0\n"
+        f"    while not pathlib.Path({str(started_2)!r}).exists() and time.monotonic() < deadline:\n"
+        "        time.sleep(0.01)\n"
+        f"    assert pathlib.Path({str(started_2)!r}).exists()\n"
+        "else:\n"
+        f"    pathlib.Path({str(started_2)!r}).write_text('1')\n"
+        f"    deadline = time.monotonic() + 3.0\n"
+        f"    while not pathlib.Path({str(started_1)!r}).exists() and time.monotonic() < deadline:\n"
+        "        time.sleep(0.01)\n"
+        f"    assert pathlib.Path({str(started_1)!r}).exists()\n",
+    )
+    workers_cfg = _write_workers_toml(tmp_path / "workers.toml", worker_bin)
+    cfg_a = _write_supervisor_toml(state_a, {"w1": wt1}, workers_cfg, lock_dir)
+    cfg_b = _write_supervisor_toml(state_b, {"w2": wt2}, workers_cfg, lock_dir)
+
+    try:
+        proc_a, client_a = _start_supervisor_proc(cfg_a, state_a)
+        proc_b, client_b = _start_supervisor_proc(cfg_b, state_b)
+        try:
+            sub_a = client_a.submit("fake-agy", "w1", "p1")
+            sub_b = client_b.submit("fake-agy", "w2", "p2")
+            res_a = client_a.wait(sub_a["job_id"], timeout_seconds=5.0)
+            res_b = client_b.wait(sub_b["job_id"], timeout_seconds=5.0)
+            assert res_a["state"] == "succeeded"
+            assert res_b["state"] == "succeeded"
+        finally:
+            _stop_proc(proc_b, client_b)
+            _stop_proc(proc_a, client_a)
+    finally:
+        shutil.rmtree(state_a, ignore_errors=True)
+        shutil.rmtree(state_b, ignore_errors=True)
+
+
+def test_sigkill_preserves_quarantine_across_supervisors_until_operator_reconcile(tmp_path: Path) -> None:
+    """Supervisor SIGKILL leaves durable workspace ownership intact until operator reconciliation."""
+    state_a = _make_state_dir()
+    state_b = _make_state_dir()
+    lock_dir = tmp_path / "ws-locks"
+    lock_dir.mkdir(mode=0o700)
+    worktree = tmp_path / "wt_crash"
+    worktree.mkdir()
+    (worktree / ".git").mkdir()
+
+    pid_file = tmp_path / "worker.pid"
+    worker_bin = _make_worker_script(
+        tmp_path / "worker_crash.py",
+        "import os, pathlib, time\n"
+        f"pathlib.Path({str(pid_file)!r}).write_text(str(os.getpid()))\n"
+        "time.sleep(1.5)\n",
+    )
+    workers_cfg = _write_workers_toml(tmp_path / "workers.toml", worker_bin)
+    cfg_a = _write_supervisor_toml(state_a, {"w1": worktree}, workers_cfg, lock_dir)
+    cfg_b = _write_supervisor_toml(state_b, {"w1": worktree}, workers_cfg, lock_dir)
+
+    lock_store = WorkspaceLockStore(lock_dir)
+    try:
+        proc_a, client_a = _start_supervisor_proc(cfg_a, state_a)
+        proc_b, client_b = _start_supervisor_proc(cfg_b, state_b)
+        try:
+            sub_a = client_a.submit("fake-agy", "w1", "crash job")
+            job_id = sub_a["job_id"]
+            deadline = time.monotonic() + 5.0
+            while not pid_file.exists() and time.monotonic() < deadline:
+                time.sleep(0.02)
+            assert pid_file.exists()
+            worker_pid = int(pid_file.read_text(encoding="utf-8").strip())
+
+            # SIGKILL Supervisor A while worker is still active.
+            os.kill(proc_a.pid, signal.SIGKILL)
+            proc_a.wait(timeout=5)
+
+            # Even though Supervisor A's process lock expired, durable owner remains.
+            owner = lock_store.owner(worktree)
+            assert owner is not None
+            assert owner["job_id"] == job_id
+
+            # Supervisor B must still reject conflicting work.
+            with pytest.raises(ProtocolError) as exc_b:
+                client_b.submit("fake-agy", "w1", "while quarantined")
+            assert exc_b.value.code == "workspace_busy"
+
+            # Wait for orphan worker to exit, then restart Supervisor A: quarantine persists.
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                try:
+                    os.kill(worker_pid, 0)
+                    time.sleep(0.03)
+                except ProcessLookupError:
+                    break
+
+            proc_a2, client_a2 = _start_supervisor_proc(cfg_a, state_a)
+            try:
+                res_a2 = client_a2.result(job_id)
+                assert res_a2["state"] == "unknown"
+                assert res_a2["quarantined"] is True
+                with pytest.raises(ProtocolError) as exc_b2:
+                    client_b.submit("fake-agy", "w1", "still quarantined after restart")
+                assert exc_b2.value.code == "workspace_busy"
+            finally:
+                _stop_proc(proc_a2, client_a2)
+
+            # Operator reconciles job_id on state_db_a -> releases cross-supervisor lock.
+            rec = reconcile_job(
+                state_a / "dispatch.sqlite3",
+                job_id,
+                "abandoned",
+                f"confirmed worker pid {worker_pid} exited",
+                "post-crash operator reconciliation",
+                confirm_worker_stopped=True,
+                workspace_lock_dir=lock_dir,
+            )
+            assert rec["state"] == "reconciled"
+            assert lock_store.owner(worktree) is None
+
+            # Now Supervisor B can dispatch to the worktree cleanly.
+            sub_b = client_b.submit("fake-agy", "w1", "after reconcile")
+            assert client_b.wait(sub_b["job_id"], timeout_seconds=5.0)["state"] == "succeeded"
+        finally:
+            _stop_proc(proc_b, client_b)
+            if proc_a.poll() is None:
+                proc_a.kill()
+                proc_a.wait(timeout=5)
+    finally:
+        shutil.rmtree(state_a, ignore_errors=True)
+        shutil.rmtree(state_b, ignore_errors=True)
+
+
+def test_corrupt_or_symlink_workspace_lock_fails_closed(tmp_path: Path) -> None:
+    """Corrupt owner records or symlinked lock dirs fail closed rather than allowing dispatch."""
+    lock_dir = tmp_path / "ws-locks"
+    lock_dir.mkdir(mode=0o700)
+    wt = tmp_path / "wt"
+    wt.mkdir()
+    (wt / ".git").mkdir()
+
+    store = WorkspaceLockStore(lock_dir)
+    # Write corrupt owner file -> owner() and acquire() both fail closed.
+    from switchyard.workspace_lock import canonical_workspace_root, workspace_id_for
+
+    ws_id = workspace_id_for(canonical_workspace_root(wt))
+    corrupt = lock_dir / f"{ws_id}.owner.json"
+    corrupt.write_text("{corrupt json", encoding="utf-8")
+    os.chmod(corrupt, 0o600)
+
+    with pytest.raises(WorkspaceLockError):
+        store.owner(wt)
+    with pytest.raises(WorkspaceLockError):
+        store.acquire(
+            wt,
+            "j-new",
+            state_dir=tmp_path / "s",
+            state_db=tmp_path / "s" / "dispatch.sqlite3",
+            supervisor_generation="g1",
+        )
+
+    # Symlinked lock dir -> fails closed.
+    sym_lock_dir = tmp_path / "sym-locks"
+    sym_lock_dir.symlink_to(lock_dir)
+    with pytest.raises(WorkspaceLockError):
+        WorkspaceLockStore(sym_lock_dir)
