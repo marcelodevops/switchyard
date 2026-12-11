@@ -578,6 +578,30 @@ def test_a_reader_never_accepts_evidence_mid_publication(state_dir, monkeypatch)
     assert settled.payload == publication.payload
 
 
+def test_publishing_one_record_does_not_hide_another(state_dir, monkeypatch):
+    """The lock is per record, not per directory.
+
+    A job directory holds ``launch``, ``exec`` and ``exit`` as independent
+    evidence.  Coordination is only needed against a publication of *the same*
+    record: a durable launch record must stay readable while the exec record is
+    being published, or a live job would flap to ``unknown``.
+    """
+    job_id = "job-independent-records"
+    launched = evidence.launch_path(state_dir, job_id)
+    evidence.write(
+        launched, {"version": evidence.VERSION, "kind": evidence.KIND_LAUNCH},
+    )
+    assert evidence.read(launched, kind=evidence.KIND_LAUNCH).state == evidence.OK
+
+    exit_path = evidence.exit_path(state_dir, job_id)
+    publication = _PausedPublication(monkeypatch, exit_path, stage=2)
+    with publication:
+        assert evidence.read(exit_path, kind=evidence.KIND_EXIT).state == evidence.UNCONFIRMED
+        still_there = evidence.read(launched, kind=evidence.KIND_LAUNCH)
+        assert still_there.state == evidence.OK, still_there
+    assert "error" not in publication.outcome
+
+
 def test_a_confirmation_fsync_failure_leaves_no_evidence(state_dir, monkeypatch):
     """When the confirmation's fsync fails the writer revokes both files, and no
     reader may have accepted them in the meantime."""

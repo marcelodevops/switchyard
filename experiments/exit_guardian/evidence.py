@@ -23,14 +23,17 @@ Confirmation alone is not enough.  Between the confirmation's own directory
 fsync and the moment it finishes, a reader can see a record *and* a matching
 confirmation while the writer is still able to revoke both because that fsync
 fails.  Publication is therefore coordinated exactly as in
-``experiments/supervisor/receipt.py``:
+``experiments/supervisor/receipt.py``, but **per record** (a job directory holds
+several independent records, and publishing one must not blind a reader to the
+others):
 
 * **writer/reader lock.**  The writer holds an exclusive ``flock`` on
-  ``<directory>/.publish.lock`` for the whole publication and drops it only once
-  the record *and* its confirmation are on disk, or after removing what it could
-  not confirm.  Readers take a shared lock, so they never observe a
-  half-published record.  The kernel drops a lock when its holder dies, which is
-  what makes the coordination crash-safe.
+  ``<directory>/.<record>.lock`` for the whole publication of that record and
+  drops it only once the record *and* its confirmation are on disk, or after
+  removing what it could not confirm.  Readers take a shared lock on the same
+  per-record file, so they never observe a half-published record.  The kernel
+  drops a lock when its holder dies, which is what makes the coordination
+  crash-safe.
 * **confirmation record.**  A free lock means "no publication is in flight"; it
   cannot speak for a writer that died before confirming.  The writer therefore
   records ``<name>.commit`` - the digest of the exact bytes it published -
@@ -61,9 +64,10 @@ EVIDENCE_DIR = "evidence"
 LOGS_DIR = "logs"
 GUARDIAN_DIR = "guardian"
 COMMIT_SUFFIX = ".commit"
-#: Publication lock inside each evidence directory.  Job ids may not start with
-#: ``.``, so this name can never collide with a record.
-LOCK_NAME = ".publish.lock"
+#: Publication lock suffix.  One lock per record (``.<record>.lock``) so that
+#: publishing one record never blocks a reader of another; record names never
+#: start with ``.``, so a lock can never collide with evidence.
+LOCK_SUFFIX = ".lock"
 #: How long a reader waits for an in-flight publication before calling the
 #: evidence unconfirmed.  Short: resolution polls and must stay cheap.
 READ_LOCK_TIMEOUT = 0.02
@@ -227,19 +231,29 @@ def _fsync_dir(path: Path) -> None:
         os.close(fd)
 
 
+def lock_path(path: Path) -> Path:
+    """The per-record publication lock belonging to ``path``."""
+    path = Path(path)
+    return path.parent / f".{path.name}{LOCK_SUFFIX}"
+
+
 @contextmanager
-def _publish_lock(directory: Path, *, exclusive: bool, timeout: float):
-    """Hold the publication lock of one evidence directory.
+def _publish_lock(path: Path, *, exclusive: bool, timeout: float):
+    """Hold the publication lock of one record.
 
     Exclusion, not just ordering: the writer keeps the lock for its whole
-    publication, so a reader that gets it can never observe a record between the
-    link and the fsync that makes it durable.  Because ``flock`` dies with its
-    holder, an acquirable lock means "nothing is being published right now" -
-    the reader still has to check the confirmation to learn whether the last
-    publication reached the disk.
+    publication, so a reader that gets it can never observe that record between
+    the link and the fsync that makes it durable.  Because ``flock`` dies with
+    its holder, an acquirable lock means "this record is not being published
+    right now" - the reader still has to check the confirmation to learn whether
+    the last publication reached the disk.
+
+    The lock is per record, not per directory: ``launch``, ``exec`` and ``exit``
+    are independent evidence, and publishing one must never make another read as
+    unconfirmed.
     """
-    directory = Path(directory)
-    fd = os.open(directory / LOCK_NAME, os.O_CREAT | os.O_RDWR, 0o600)
+    directory = Path(path).parent
+    fd = os.open(lock_path(path), os.O_CREAT | os.O_RDWR, 0o600)
     mode = fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH
     deadline = time.monotonic() + timeout
     try:
@@ -254,8 +268,7 @@ def _publish_lock(directory: Path, *, exclusive: bool, timeout: float):
                     ) from exc
                 if time.monotonic() >= deadline:
                     raise LockTimeout(
-                        f"evidence directory {directory} is held by a publisher"
-                        f" for {timeout:.2f}s"
+                        f"{path.name} is held by a publisher for {timeout:.2f}s"
                     ) from exc
                 time.sleep(_LOCK_POLL)
         yield
@@ -301,15 +314,15 @@ def write(path: Path, payload: dict) -> dict:
     record whose directory entry could still vanish in a crash, and a failed
     publication removes whatever it wrote instead of leaving half evidence.
 
-    The whole publication runs under the directory's exclusive publish lock, so
-    no reader can accept the record while this writer is still able to revoke it
-    - which it does when either directory fsync fails.
+    The whole publication runs under the record's exclusive publish lock, so no
+    reader can accept the record while this writer is still able to revoke it -
+    which it does when either directory fsync fails.
     """
     path = Path(path)
     _private_mkdir(path.parent)
     body = json.dumps(payload, sort_keys=True).encode("utf-8") + b"\n"
     digest = hashlib.sha256(body).hexdigest()
-    with _publish_lock(path.parent, exclusive=True, timeout=WRITE_LOCK_TIMEOUT):
+    with _publish_lock(path, exclusive=True, timeout=WRITE_LOCK_TIMEOUT):
         created = False
         try:
             _write_durably(path, body, create_only=True)
@@ -332,17 +345,17 @@ def write(path: Path, payload: dict) -> dict:
 def read(path: Path, *, kind: str) -> Record:
     """Classify one evidence file without trusting any of its contents.
 
-    The read happens under the directory's shared publish lock, so a record that
-    is visible while its writer is still inside the publication window - the
-    state in which a failed fsync would revoke it - is ``unconfirmed`` rather
-    than evidence.  A publication in flight and a directory that cannot be
-    locked are both answered the same way: not evidence.
+    The read happens under the record's shared publish lock, so a record that is
+    visible while its writer is still inside the publication window - the state
+    in which a failed fsync would revoke it - is ``unconfirmed`` rather than
+    evidence.  A publication in flight and a lock that cannot be taken are both
+    answered the same way: not evidence.
     """
     path = Path(path)
     if not path.parent.is_dir():
         return Record(MISSING, f"no {kind} evidence was recorded")
     try:
-        with _publish_lock(path.parent, exclusive=False, timeout=READ_LOCK_TIMEOUT):
+        with _publish_lock(path, exclusive=False, timeout=READ_LOCK_TIMEOUT):
             return _classify(path, kind=kind)
     except LockTimeout as exc:
         return Record(UNCONFIRMED, f"{kind} evidence is being published: {exc}")

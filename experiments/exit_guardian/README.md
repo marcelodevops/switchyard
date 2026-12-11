@@ -96,18 +96,23 @@ confirmation's own directory fsync, a reader sees the record *and* a matching
 confirmation, and a failed fsync then revokes both. Publication is therefore
 also **coordinated**, exactly as in `experiments/supervisor/receipt.py`:
 
-- the writer holds an exclusive `flock` on `<directory>/.publish.lock` for the
+- the writer holds an exclusive `flock` on `<directory>/.<record>.lock` for the
   whole publication and drops it only after the record and its confirmation are
   on disk, or after removing what it could not confirm;
-- readers take a shared lock with a 20 ms budget. A publication in flight is
-  answered `unconfirmed`, never `ok`; a free lock means "nothing is being
-  published right now";
+- readers take a shared lock on that same per-record file, with a 20 ms budget.
+  A publication of *that* record in flight is answered `unconfirmed`, never `ok`;
+  a free lock means "this record is not being published right now";
+- the lock is per record, not per directory: `launch`, `exec` and `exit` are
+  independent evidence, so publishing one must never make another read as
+  unconfirmed (a directory-wide lock does exactly that, and turns a live job's
+  `pending` into `unknown`);
 - the kernel drops a `flock` when its holder dies, which is what makes the
   coordination crash-safe: a writer killed before confirming leaves a visible
   record with no (or a stale) confirmation, and that stays `unconfirmed`.
 
-So reading evidence creates `<directory>/.publish.lock` (a lock file, never a
-record); resolution stays read-only with respect to evidence.
+So reading evidence creates one `<directory>/.<record>.lock` per record file it
+reads (lock files, never records); resolution stays read-only with respect to
+evidence.
 
 ### How execution and termination are distinguished
 
@@ -238,6 +243,7 @@ statuses. No model, network, Pipebridge or AI CLI is involved.
 | `test_resolution_never_replays_and_does_not_rewrite_evidence` | resolving twice returns the same verdict and writes nothing; a second launch of the job is refused |
 | `test_missing_expectation_is_unknown_not_success` | nothing to bind to resolves to `unknown` and writes nothing |
 | `test_a_reader_never_accepts_evidence_mid_publication` | a writer paused in front of the confirmation fsync has published both files, and the reader still reports `unconfirmed`; it becomes `ok` only after the writer finishes |
+| `test_publishing_one_record_does_not_hide_another` | a durable `launch` record stays `ok` while `exit` is mid-publication; the lock is per record, so publication never invents an `unknown` for another record |
 | `test_a_confirmation_fsync_failure_leaves_no_evidence` | when that fsync fails, the record the reader refused is removed by its writer and the result is `missing` |
 | `test_unavailable_process_state_is_not_liveness` | `state() -> None` makes `is_running()` and `same_process()` false, never true |
 | `test_pre_exec_death_with_unavailable_liveness_stays_unknown` | a child killed before `execve` while the liveness witness is blind stays `ambiguous`/`unknown` instead of being confirmed by the unavailable state |
