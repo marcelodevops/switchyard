@@ -99,13 +99,16 @@ def _start_supervisor(
         start_new_session=True,
     )
     try:
-        _wait_for(
-            lambda: runtime.job_record_path(spool, job_id).exists(),
-            timeout=15,
-            message="job record",
-        )
-        record = runtime.status(job_id, spool_dir=spool)
-        assert record["state"] == "launched", record
+        # The record is visible as `launching` before the PIDs are written, so
+        # wait for the `launched` transition rather than just for the file.
+        def _launched() -> dict | None:
+            try:
+                record = runtime.status(job_id, spool_dir=spool)
+            except runtime.LaunchError:
+                return None
+            return record if record.get("state") == "launched" else None
+
+        _wait_for(_launched, timeout=15, message="launched job record")
     except Exception:
         proc.kill()
         proc.wait(timeout=5)
