@@ -12,16 +12,20 @@ import tempfile
 import threading
 import time
 
+from unittest.mock import patch
+
 import pytest
 
-from switchyard.reconcile_cli import reconcile_job
+from switchyard.job_store import JobStore
+from switchyard.reconcile_cli import reconcile_job, recover_workspace_ownership
 from switchyard.supervisor import (
     ProtocolError,
+    Supervisor,
     SupervisorClient,
     SupervisorUnavailable,
     load_config,
 )
-from switchyard.workspace_lock import WorkspaceLockError, WorkspaceLockStore
+from switchyard.workspace_lock import WorkspaceLockError, WorkspaceLockStore, workspace_identity
 
 
 def _make_state_dir() -> Path:
@@ -51,7 +55,6 @@ def _write_supervisor_toml(
     state_dir: Path,
     workspaces: dict[str, Path],
     workers_cfg: Path,
-    lock_dir: Path,
 ) -> Path:
     cfg = state_dir / "supervisor.toml"
     ws_lines = "\n".join(
@@ -64,7 +67,6 @@ def _write_supervisor_toml(
         f'state_db = "{state_dir / "dispatch.sqlite3"}"\n'
         f'socket = "{state_dir / "supervisor.sock"}"\n'
         f'workers_config = "{workers_cfg}"\n'
-        f'workspace_lock_dir = "{lock_dir}"\n'
         "heartbeat_interval = 0.05\n"
         "max_jobs = 16\n"
         "\n"
@@ -112,12 +114,15 @@ def _stop_proc(proc: subprocess.Popen, client: SupervisorClient) -> None:
         proc.wait(timeout=5)
 
 
-def test_two_supervisors_exclude_same_worktree_and_release_after_completion(tmp_path: Path) -> None:
+def test_two_supervisors_exclude_same_worktree_and_release_after_completion(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Two supervisors with different state dirs cannot overlap on one worktree until completion."""
     state_a = _make_state_dir()
     state_b = _make_state_dir()
     lock_dir = tmp_path / "ws-locks"
     lock_dir.mkdir(mode=0o700)
+    monkeypatch.setenv("SWITCHYARD_WORKSPACE_LOCK_DIR", str(lock_dir))
     worktree = tmp_path / "wt1"
     worktree.mkdir()
     (worktree / ".git").mkdir()
@@ -132,8 +137,8 @@ def test_two_supervisors_exclude_same_worktree_and_release_after_completion(tmp_
         "    time.sleep(0.02)\n",
     )
     workers_cfg = _write_workers_toml(tmp_path / "workers.toml", worker_bin)
-    cfg_a = _write_supervisor_toml(state_a, {"w1": worktree}, workers_cfg, lock_dir)
-    cfg_b = _write_supervisor_toml(state_b, {"w1": worktree}, workers_cfg, lock_dir)
+    cfg_a = _write_supervisor_toml(state_a, {"w1": worktree}, workers_cfg)
+    cfg_b = _write_supervisor_toml(state_b, {"w1": worktree}, workers_cfg)
 
     try:
         proc_a, client_a = _start_supervisor_proc(cfg_a, state_a)
@@ -159,12 +164,15 @@ def test_two_supervisors_exclude_same_worktree_and_release_after_completion(tmp_
         shutil.rmtree(state_b, ignore_errors=True)
 
 
-def test_concurrent_cross_supervisor_submissions_allow_only_one(tmp_path: Path) -> None:
+def test_concurrent_cross_supervisor_submissions_allow_only_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Concurrent submissions from two supervisors allow at most one owner."""
     state_a = _make_state_dir()
     state_b = _make_state_dir()
     lock_dir = tmp_path / "ws-locks"
     lock_dir.mkdir(mode=0o700)
+    monkeypatch.setenv("SWITCHYARD_WORKSPACE_LOCK_DIR", str(lock_dir))
     worktree = tmp_path / "wt_race"
     worktree.mkdir()
     (worktree / ".git").mkdir()
@@ -178,8 +186,8 @@ def test_concurrent_cross_supervisor_submissions_allow_only_one(tmp_path: Path) 
         "time.sleep(0.25)\n",
     )
     workers_cfg = _write_workers_toml(tmp_path / "workers.toml", worker_bin)
-    cfg_a = _write_supervisor_toml(state_a, {"w1": worktree}, workers_cfg, lock_dir)
-    cfg_b = _write_supervisor_toml(state_b, {"w1": worktree}, workers_cfg, lock_dir)
+    cfg_a = _write_supervisor_toml(state_a, {"w1": worktree}, workers_cfg)
+    cfg_b = _write_supervisor_toml(state_b, {"w1": worktree}, workers_cfg)
 
     try:
         proc_a, client_a = _start_supervisor_proc(cfg_a, state_a)
@@ -219,12 +227,15 @@ def test_concurrent_cross_supervisor_submissions_allow_only_one(tmp_path: Path) 
         shutil.rmtree(state_b, ignore_errors=True)
 
 
-def test_aliases_and_symlinks_cannot_bypass_workspace_lock(tmp_path: Path) -> None:
+def test_aliases_and_symlinks_cannot_bypass_workspace_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Different workspace aliases and symlinks pointing to the same worktree share one lock."""
     state_a = _make_state_dir()
     state_b = _make_state_dir()
     lock_dir = tmp_path / "ws-locks"
     lock_dir.mkdir(mode=0o700)
+    monkeypatch.setenv("SWITCHYARD_WORKSPACE_LOCK_DIR", str(lock_dir))
     real_wt = tmp_path / "real_wt"
     real_wt.mkdir()
     (real_wt / ".git").mkdir()
@@ -239,8 +250,8 @@ def test_aliases_and_symlinks_cannot_bypass_workspace_lock(tmp_path: Path) -> No
         "    time.sleep(0.02)\n",
     )
     workers_cfg = _write_workers_toml(tmp_path / "workers.toml", worker_bin)
-    cfg_a = _write_supervisor_toml(state_a, {"alpha": real_wt}, workers_cfg, lock_dir)
-    cfg_b = _write_supervisor_toml(state_b, {"beta": symlink_wt}, workers_cfg, lock_dir)
+    cfg_a = _write_supervisor_toml(state_a, {"alpha": real_wt}, workers_cfg)
+    cfg_b = _write_supervisor_toml(state_b, {"beta": symlink_wt}, workers_cfg)
 
     try:
         proc_a, client_a = _start_supervisor_proc(cfg_a, state_a)
@@ -260,12 +271,15 @@ def test_aliases_and_symlinks_cannot_bypass_workspace_lock(tmp_path: Path) -> No
         shutil.rmtree(state_b, ignore_errors=True)
 
 
-def test_independent_git_worktrees_execute_concurrently(tmp_path: Path) -> None:
+def test_independent_git_worktrees_execute_concurrently(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Two supervisors targeting distinct Git worktrees execute concurrently without blocking."""
     state_a = _make_state_dir()
     state_b = _make_state_dir()
     lock_dir = tmp_path / "ws-locks"
     lock_dir.mkdir(mode=0o700)
+    monkeypatch.setenv("SWITCHYARD_WORKSPACE_LOCK_DIR", str(lock_dir))
     wt1 = tmp_path / "wt1"
     wt2 = tmp_path / "wt2"
     wt1.mkdir()
@@ -295,8 +309,8 @@ def test_independent_git_worktrees_execute_concurrently(tmp_path: Path) -> None:
         f"    assert pathlib.Path({str(started_1)!r}).exists()\n",
     )
     workers_cfg = _write_workers_toml(tmp_path / "workers.toml", worker_bin)
-    cfg_a = _write_supervisor_toml(state_a, {"w1": wt1}, workers_cfg, lock_dir)
-    cfg_b = _write_supervisor_toml(state_b, {"w2": wt2}, workers_cfg, lock_dir)
+    cfg_a = _write_supervisor_toml(state_a, {"w1": wt1}, workers_cfg)
+    cfg_b = _write_supervisor_toml(state_b, {"w2": wt2}, workers_cfg)
 
     try:
         proc_a, client_a = _start_supervisor_proc(cfg_a, state_a)
@@ -316,12 +330,15 @@ def test_independent_git_worktrees_execute_concurrently(tmp_path: Path) -> None:
         shutil.rmtree(state_b, ignore_errors=True)
 
 
-def test_sigkill_preserves_quarantine_across_supervisors_until_operator_reconcile(tmp_path: Path) -> None:
+def test_sigkill_preserves_quarantine_across_supervisors_until_operator_reconcile(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Supervisor SIGKILL leaves durable workspace ownership intact until operator reconciliation."""
     state_a = _make_state_dir()
     state_b = _make_state_dir()
     lock_dir = tmp_path / "ws-locks"
     lock_dir.mkdir(mode=0o700)
+    monkeypatch.setenv("SWITCHYARD_WORKSPACE_LOCK_DIR", str(lock_dir))
     worktree = tmp_path / "wt_crash"
     worktree.mkdir()
     (worktree / ".git").mkdir()
@@ -334,8 +351,8 @@ def test_sigkill_preserves_quarantine_across_supervisors_until_operator_reconcil
         "time.sleep(1.5)\n",
     )
     workers_cfg = _write_workers_toml(tmp_path / "workers.toml", worker_bin)
-    cfg_a = _write_supervisor_toml(state_a, {"w1": worktree}, workers_cfg, lock_dir)
-    cfg_b = _write_supervisor_toml(state_b, {"w1": worktree}, workers_cfg, lock_dir)
+    cfg_a = _write_supervisor_toml(state_a, {"w1": worktree}, workers_cfg)
+    cfg_b = _write_supervisor_toml(state_b, {"w1": worktree}, workers_cfg)
 
     lock_store = WorkspaceLockStore(lock_dir)
     try:
@@ -392,7 +409,6 @@ def test_sigkill_preserves_quarantine_across_supervisors_until_operator_reconcil
                 f"confirmed worker pid {worker_pid} exited",
                 "post-crash operator reconciliation",
                 confirm_worker_stopped=True,
-                workspace_lock_dir=lock_dir,
             )
             assert rec["state"] == "reconciled"
             assert lock_store.owner(worktree) is None
@@ -443,3 +459,136 @@ def test_corrupt_or_symlink_workspace_lock_fails_closed(tmp_path: Path) -> None:
     sym_lock_dir.symlink_to(lock_dir)
     with pytest.raises(WorkspaceLockError):
         WorkspaceLockStore(sym_lock_dir)
+
+
+def test_authoritative_lock_domain_cannot_be_overridden_by_config_and_handles_case(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Supervisor config cannot override lock domain; inode identity handles case-insensitive paths."""
+    state_dir = _make_state_dir()
+    lock_dir = tmp_path / "auth-locks"
+    lock_dir.mkdir(mode=0o700)
+    monkeypatch.setenv("SWITCHYARD_WORKSPACE_LOCK_DIR", str(lock_dir))
+    wt = tmp_path / "CaseWorktree"
+    wt.mkdir()
+    (wt / ".git").mkdir()
+    worker_bin = _make_worker_script(tmp_path / "w.py", "pass\n")
+    workers_cfg = _write_workers_toml(tmp_path / "workers.toml", worker_bin)
+
+    # Attempting to configure workspace_lock_dir in supervisor TOML must fail.
+    bad_cfg = state_dir / "bad.toml"
+    bad_cfg.write_text(
+        "[supervisor]\n"
+        f'state_dir = "{state_dir}"\n'
+        f'workers_config = "{workers_cfg}"\n'
+        f'workspace_lock_dir = "{tmp_path / "rogue-locks"}"\n'
+        "[workspaces]\n"
+        f'w1 = "{wt}"\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="workspace_lock_dir is not configurable"):
+        load_config(bad_cfg)
+
+    # On case-insensitive filesystems (e.g. APFS), differing case points to the same (dev, ino).
+    alt_case = tmp_path / "caseworktree"
+    if alt_case.exists() and os.path.samefile(wt, alt_case):
+        id1, dev1, ino1 = workspace_identity(wt)
+        id2, dev2, ino2 = workspace_identity(alt_case)
+        assert (id1, dev1, ino1) == (id2, dev2, ino2)
+
+    shutil.rmtree(state_dir, ignore_errors=True)
+
+
+def test_interrupted_reconciliation_retry_and_crash_windows_recover_safely(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Interrupted reconciliation, pre-JobStore lock, and pre-release terminal commit recover safely."""
+    lock_dir = tmp_path / "ws-locks"
+    lock_dir.mkdir(mode=0o700)
+    monkeypatch.setenv("SWITCHYARD_WORKSPACE_LOCK_DIR", str(lock_dir))
+    lock_store = WorkspaceLockStore()
+
+    wt1 = tmp_path / "wt1"
+    wt2 = tmp_path / "wt2"
+    wt3 = tmp_path / "wt3"
+    for wt in (wt1, wt2, wt3):
+        wt.mkdir()
+        (wt / ".git").mkdir()
+
+    # Window 1: Reconciliation committed before ownership release; retry is idempotent.
+    db1 = tmp_path / "s1" / "dispatch.sqlite3"
+    db1.parent.mkdir(mode=0o700)
+    s1 = JobStore(db1)
+    lock_store.acquire(wt1, "job-rec", state_dir=db1.parent, state_db=db1, supervisor_generation="g1")
+    s1.create(
+        "job-rec", "agy", "w1", wt1, "p",
+        workspace_id=workspace_identity(wt1)[0],
+        workspace_lock_domain=str(lock_dir),
+    )
+    s1.transition("job-rec", "unknown", "", False, "crashed")
+    s1.close()
+
+    with patch.object(WorkspaceLockStore, "release", side_effect=WorkspaceLockError("disk hiccup")):
+        with pytest.raises(WorkspaceLockError):
+            reconcile_job(
+                db1, "job-rec", "abandoned", "pid dead", "first try", confirm_worker_stopped=True
+            )
+    assert lock_store.owner(wt1) is not None
+
+    # Retry completes ownership release without duplicating or overwriting reconciliation evidence.
+    retry_res = reconcile_job(
+        db1, "job-rec", "confirmed_stopped", "retry evidence", "retry release", confirm_worker_stopped=True
+    )
+    assert retry_res["already_reconciled"] is True
+    assert retry_res["ownership_released"] is True
+    assert retry_res["decision"] == "abandoned"  # original reconciliation preserved!
+    assert lock_store.owner(wt1) is None
+
+    # Once released, retrying reconciliation again is rejected normally.
+    with pytest.raises(ValueError, match="already reconciled"):
+        reconcile_job(
+            db1, "job-rec", "abandoned", "third", "third", confirm_worker_stopped=True
+        )
+
+    # Window 2: Ownership acquired before JobStore creation (job missing from JobStore).
+    db2 = tmp_path / "s2" / "dispatch.sqlite3"
+    db2.parent.mkdir(mode=0o700)
+    s2 = JobStore(db2)
+    s2.close()
+    lock_store.acquire(wt2, "job-pre-db", state_dir=db2.parent, state_db=db2, supervisor_generation="g2")
+    assert lock_store.owner(wt2) is not None
+    rec2 = recover_workspace_ownership(
+        db2, "job-pre-db", "confirmed no process launched", "crash before db create", confirm_worker_stopped=True
+    )
+    assert rec2["released"] is True
+    assert rec2["prior_state"] is None
+    assert lock_store.owner(wt2) is None
+
+    # Window 3: Terminal job committed before ownership release; both operator CLI and supervisor startup release.
+    db3 = tmp_path / "s3" / "dispatch.sqlite3"
+    db3.parent.mkdir(mode=0o700)
+    s3 = JobStore(db3)
+    s3.create("job-term", "agy", "w1", wt3, "p")
+    s3.transition("job-term", "succeeded", "", False, "done")
+    s3.close()
+    lock_store.acquire(wt3, "job-term", state_dir=db3.parent, state_db=db3, supervisor_generation="g3")
+    assert lock_store.owner(wt3) is not None
+    rec3 = recover_workspace_ownership(
+        db3, "job-term", "job already succeeded", "crash before release", confirm_worker_stopped=True
+    )
+    assert rec3["released"] is True
+    assert rec3["prior_state"] == "succeeded"
+    assert lock_store.owner(wt3) is None
+
+    # Unresolved job cannot be released via recover_workspace_ownership without reconciling first.
+    s3b = JobStore(db3)
+    s3b.create("job-unk", "agy", "w1", wt3, "p")
+    s3b.transition("job-unk", "unknown", "", False, "still unknown")
+    s3b.close()
+    lock_store.acquire(wt3, "job-unk", state_dir=db3.parent, state_db=db3, supervisor_generation="g3")
+    with pytest.raises(ValueError, match="must be reconciled"):
+        recover_workspace_ownership(
+            db3, "job-unk", "ev", "rsn", confirm_worker_stopped=True
+        )
+    assert lock_store.owner(wt3) is not None
+
