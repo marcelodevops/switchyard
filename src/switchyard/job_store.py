@@ -27,6 +27,11 @@ MIGRATIONS = (
     ("exit_code", "INTEGER"),
     ("idempotency_key", "TEXT"),
     ("request_fingerprint", "TEXT"),
+    ("collector_pid", "INTEGER"),
+    ("collector_start", "TEXT"),
+    ("collector_state", "TEXT"),
+    ("workspace_id", "TEXT"),
+    ("workspace_lock_domain", "TEXT"),
 )
 
 
@@ -89,7 +94,9 @@ class JobStore:
                     launch_tag TEXT, launch_generation TEXT, generation TEXT,
                     worker_pid INTEGER, worker_start TEXT, worker_tag TEXT,
                     receipt TEXT, receipt_state TEXT, exit_code INTEGER,
-                    idempotency_key TEXT, request_fingerprint TEXT
+                    idempotency_key TEXT, request_fingerprint TEXT,
+                    collector_pid INTEGER, collector_start TEXT, collector_state TEXT,
+                    workspace_id TEXT, workspace_lock_domain TEXT
                 );
                 CREATE TABLE IF NOT EXISTS transitions (
                     seq INTEGER PRIMARY KEY, job_id TEXT NOT NULL,
@@ -109,6 +116,16 @@ class JobStore:
                     request_fingerprint TEXT NOT NULL,
                     job_id TEXT NOT NULL UNIQUE,
                     created_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS ownership_recoveries (
+                    seq INTEGER PRIMARY KEY,
+                    job_id TEXT NOT NULL,
+                    workspace_id TEXT,
+                    lock_domain TEXT,
+                    prior_state TEXT,
+                    evidence TEXT NOT NULL,
+                    reason TEXT NOT NULL,
+                    recovered_at TEXT NOT NULL
                 );
             """)
             self._migrate()
@@ -156,6 +173,8 @@ class JobStore:
         launch_generation: str | None = None,
         generation: str | None = None,
         idempotency_key: str | None = None,
+        workspace_id: str | None = None,
+        workspace_lock_domain: str | None = None,
     ):
         if idempotency_key is not None:
             return self.create_idempotent(
@@ -168,6 +187,8 @@ class JobStore:
                 launch_tag=launch_tag,
                 launch_generation=launch_generation,
                 generation=generation,
+                workspace_id=workspace_id,
+                workspace_lock_domain=workspace_lock_domain,
             )
         timestamp = now()
         with self._tx_lock:
@@ -176,11 +197,13 @@ class JobStore:
                 self.db.execute(
                     """INSERT INTO jobs
                        (job_id,worker,workspace,root,prompt,state,
-                        launch_tag,launch_generation,generation,created_at,updated_at)
-                       VALUES (?,?,?,?,?,'queued',?,?,?,?,?)""",
+                        launch_tag,launch_generation,generation,
+                        workspace_id,workspace_lock_domain,created_at,updated_at)
+                       VALUES (?,?,?,?,?,'queued',?,?,?,?,?,?,?)""",
                     (
                         job_id, worker, workspace, str(root), prompt,
-                        launch_tag, launch_generation, generation, timestamp, timestamp,
+                        launch_tag, launch_generation, generation,
+                        workspace_id, workspace_lock_domain, timestamp, timestamp,
                     ),
                 )
                 reason = (
@@ -204,6 +227,8 @@ class JobStore:
         launch_tag: str | None = None,
         launch_generation: str | None = None,
         generation: str | None = None,
+        workspace_id: str | None = None,
+        workspace_lock_domain: str | None = None,
     ) -> IdempotentCreateResult:
         """Atomically create a job or return/reject an existing idempotent record."""
         key = validate_idempotency_key(idempotency_key)
@@ -244,12 +269,14 @@ class JobStore:
                     """INSERT INTO jobs
                        (job_id,worker,workspace,root,prompt,state,
                         launch_tag,launch_generation,generation,
-                        idempotency_key,request_fingerprint,created_at,updated_at)
-                       VALUES (?,?,?,?,?,'queued',?,?,?,?,?,?,?)""",
+                        idempotency_key,request_fingerprint,
+                        workspace_id,workspace_lock_domain,created_at,updated_at)
+                       VALUES (?,?,?,?,?,'queued',?,?,?,?,?,?,?,?,?)""",
                     (
                         job_id, worker, workspace, str(root), prompt,
                         launch_tag, launch_generation, generation,
-                        key, fingerprint, timestamp, timestamp,
+                        key, fingerprint, workspace_id, workspace_lock_domain,
+                        timestamp, timestamp,
                     ),
                 )
                 reason = (
@@ -304,6 +331,9 @@ class JobStore:
         receipt: str | None = None,
         receipt_state: str | None = None,
         exit_code: int | None = None,
+        collector_pid: int | None = None,
+        collector_start: str | None = None,
+        collector_state: str | None = None,
     ):
         timestamp = now()
         assignments = ["state=?", "output=?", "truncated=?", "updated_at=?"]
@@ -316,6 +346,9 @@ class JobStore:
             ("receipt", receipt),
             ("receipt_state", receipt_state),
             ("exit_code", exit_code),
+            ("collector_pid", collector_pid),
+            ("collector_start", collector_start),
+            ("collector_state", collector_state),
         ):
             if value is not None:
                 assignments.append(f"{column}=?")
@@ -343,6 +376,9 @@ class JobStore:
         receipt: str | None = None,
         receipt_state: str | None = None,
         exit_code: int | None = None,
+        collector_pid: int | None = None,
+        collector_start: str | None = None,
+        collector_state: str | None = None,
     ):
         with self._tx_lock:
             self._require_open()
@@ -360,6 +396,9 @@ class JobStore:
                     receipt=receipt,
                     receipt_state=receipt_state,
                     exit_code=exit_code,
+                    collector_pid=collector_pid,
+                    collector_start=collector_start,
+                    collector_state=collector_state,
                 )
 
     def visible(self):
@@ -443,3 +482,43 @@ class JobStore:
                 (job_id,),
             ).fetchone()
             return dict(row) if row is not None else None
+
+    def record_ownership_recovery(
+        self,
+        job_id: str,
+        *,
+        workspace_id: str | None,
+        lock_domain: str | None,
+        prior_state: str | None,
+        evidence: str,
+        reason: str,
+    ) -> dict:
+        timestamp = now()
+        with self._tx_lock:
+            self._require_open()
+            with self.db:
+                self.db.execute(
+                    """INSERT INTO ownership_recoveries
+                       (job_id, workspace_id, lock_domain, prior_state, evidence, reason, recovered_at)
+                       VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                    (job_id, workspace_id, lock_domain, prior_state, evidence, reason, timestamp),
+                )
+        return {
+            "job_id": job_id,
+            "workspace_id": workspace_id,
+            "lock_domain": lock_domain,
+            "prior_state": prior_state,
+            "evidence": evidence,
+            "reason": reason,
+            "recovered_at": timestamp,
+        }
+
+    def ownership_recoveries(self, job_id: str) -> list[dict]:
+        with self._tx_lock:
+            self._require_open()
+            rows = self.db.execute(
+                """SELECT job_id, workspace_id, lock_domain, prior_state, evidence, reason, recovered_at
+                   FROM ownership_recoveries WHERE job_id=? ORDER BY seq""",
+                (job_id,),
+            ).fetchall()
+            return [dict(r) for r in rows]
