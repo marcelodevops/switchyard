@@ -21,7 +21,7 @@ import time
 
 import pytest
 
-from conftest import ROOT, stub_argv
+from experiments.supervisor.tests.conftest import ROOT, stub_argv
 from experiments.supervisor import identity, receipt
 from experiments.supervisor.journal import Journal
 from experiments.supervisor.protocol import ProtocolError
