@@ -17,6 +17,9 @@ Switchyard supports optional caller-supplied idempotency keys at the `JobStore` 
 - **Fail-Closed & Migrations**:
   - Any SQLite error or trigger abort during creation rolls back the entire transaction (`jobs`, `transitions`, `idempotency_keys`).
   - Legacy databases are migrated backward-compatibly on `JobStore(...)` open via `MIGRATIONS` and `CREATE TABLE IF NOT EXISTS idempotency_keys`.
+- **Concurrency & Transaction Isolation**:
+  - All `JobStore` public read APIs (`idempotency_record`, `visible`, `history`, `reconciliation`), write APIs (`create`, `create_idempotent`, `transition`, `forget`, `reconcile`), and `close()` serialize on `self._tx_lock`, ensuring concurrent readers never observe uncommitted writes and `close()` waits for in-flight operations.
+  - Direct access to `JobStore.db` bypasses `self._tx_lock` and is only supported on a single thread when no concurrent `JobStore` operations are running.
 
 ## Remaining Limitations
 
