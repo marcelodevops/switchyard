@@ -9,6 +9,17 @@ import sqlite3
 
 UNRESOLVED_STATES = ("unknown", "interrupted", "orphaned")
 RECONCILIATION_DECISIONS = ("confirmed_stopped", "abandoned", "completed_externally")
+MIGRATIONS = (
+    ("launch_tag", "TEXT"),
+    ("launch_generation", "TEXT"),
+    ("generation", "TEXT"),
+    ("worker_pid", "INTEGER"),
+    ("worker_start", "TEXT"),
+    ("worker_tag", "TEXT"),
+    ("receipt", "TEXT"),
+    ("receipt_state", "TEXT"),
+    ("exit_code", "INTEGER"),
+)
 
 
 def now():
@@ -22,7 +33,7 @@ class JobStore:
     SQLite transactions commit the snapshot and transition together.
     """
 
-    def __init__(self, path: Path):
+    def __init__(self, path: Path, *, recover_on_open: bool = True):
         path = path.expanduser().resolve()
         path.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
         lock_path = Path(f"{path}.lock")
@@ -57,7 +68,10 @@ class JobStore:
                     prompt TEXT NOT NULL, state TEXT NOT NULL,
                     output TEXT NOT NULL DEFAULT '', truncated INTEGER NOT NULL DEFAULT 0,
                     created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
-                    forgotten INTEGER NOT NULL DEFAULT 0
+                    forgotten INTEGER NOT NULL DEFAULT 0,
+                    launch_tag TEXT, launch_generation TEXT, generation TEXT,
+                    worker_pid INTEGER, worker_start TEXT, worker_tag TEXT,
+                    receipt TEXT, receipt_state TEXT, exit_code INTEGER
                 );
                 CREATE TABLE IF NOT EXISTS transitions (
                     seq INTEGER PRIMARY KEY, job_id TEXT NOT NULL,
@@ -73,46 +87,134 @@ class JobStore:
                     reconciled_at TEXT NOT NULL
                 );
             """)
-            with self.db:
-                for row in self.db.execute(
-                    "SELECT job_id FROM jobs WHERE state IN ('queued','running')"
-                ).fetchall():
-                    self._transition(row["job_id"], "unknown", "", False,
-                                     "previous server exited; worker outcome unconfirmed")
+            self._migrate()
+            if recover_on_open:
+                with self.db:
+                    for row in self.db.execute(
+                        "SELECT job_id FROM jobs WHERE state IN ('queued','running')"
+                    ).fetchall():
+                        self._transition(row["job_id"], "unknown", "", False,
+                                         "previous server exited; worker outcome unconfirmed")
         except BaseException:
             if hasattr(self, "db"):
                 self.db.close()
             self.lock.close()
             raise
 
+    def _migrate(self) -> None:
+        present = {row["name"] for row in self.db.execute("PRAGMA table_info(jobs)")}
+        with self.db:
+            for name, declaration in MIGRATIONS:
+                if name not in present:
+                    self.db.execute(f"ALTER TABLE jobs ADD COLUMN {name} {declaration}")
+
     def close(self):
         self.db.close()
         self.lock.close()
 
-    def create(self, job_id, worker, workspace, root, prompt):
+    def create(
+        self,
+        job_id,
+        worker,
+        workspace,
+        root,
+        prompt,
+        *,
+        launch_tag: str | None = None,
+        launch_generation: str | None = None,
+        generation: str | None = None,
+    ):
         timestamp = now()
         with self.db:
             self.db.execute(
                 """INSERT INTO jobs
-                   (job_id,worker,workspace,root,prompt,state,created_at,updated_at)
-                   VALUES (?,?,?,?,?,'queued',?,?)""",
-                (job_id, worker, workspace, str(root), prompt, timestamp, timestamp),
+                   (job_id,worker,workspace,root,prompt,state,
+                    launch_tag,launch_generation,generation,created_at,updated_at)
+                   VALUES (?,?,?,?,?,'queued',?,?,?,?,?)""",
+                (
+                    job_id, worker, workspace, str(root), prompt,
+                    launch_tag, launch_generation, generation, timestamp, timestamp,
+                ),
             )
-            self.db.execute("INSERT INTO transitions(job_id,state,timestamp,reason) VALUES (?,?,?,?)",
-                            (job_id, "queued", timestamp, "accepted before execution"))
+            reason = (
+                f"accepted before execution; launch_tag={launch_tag!r} generation={launch_generation!r}"
+                if launch_tag is not None else "accepted before execution"
+            )
+            self.db.execute(
+                "INSERT INTO transitions(job_id,state,timestamp,reason) VALUES (?,?,?,?)",
+                (job_id, "queued", timestamp, reason),
+            )
 
-    def _transition(self, job_id, state, output, truncated, reason):
+    def _transition(
+        self,
+        job_id,
+        state,
+        output,
+        truncated,
+        reason,
+        *,
+        generation: str | None = None,
+        worker_pid: int | None = None,
+        worker_start: str | None = None,
+        worker_tag: str | None = None,
+        receipt: str | None = None,
+        receipt_state: str | None = None,
+        exit_code: int | None = None,
+    ):
         timestamp = now()
+        assignments = ["state=?", "output=?", "truncated=?", "updated_at=?"]
+        values: list = [state, output, int(truncated), timestamp]
+        for column, value in (
+            ("generation", generation),
+            ("worker_pid", worker_pid),
+            ("worker_start", worker_start),
+            ("worker_tag", worker_tag),
+            ("receipt", receipt),
+            ("receipt_state", receipt_state),
+            ("exit_code", exit_code),
+        ):
+            if value is not None:
+                assignments.append(f"{column}=?")
+                values.append(value)
+        values.append(job_id)
         self.db.execute(
-            "UPDATE jobs SET state=?,output=?,truncated=?,updated_at=? WHERE job_id=?",
-            (state, output, int(truncated), timestamp, job_id),
+            f"UPDATE jobs SET {', '.join(assignments)} WHERE job_id=?",
+            values,
         )
         self.db.execute("INSERT INTO transitions(job_id,state,timestamp,reason) VALUES (?,?,?,?)",
                         (job_id, state, timestamp, reason))
 
-    def transition(self, job_id, state, output="", truncated=False, reason=""):
+    def transition(
+        self,
+        job_id,
+        state,
+        output="",
+        truncated=False,
+        reason="",
+        *,
+        generation: str | None = None,
+        worker_pid: int | None = None,
+        worker_start: str | None = None,
+        worker_tag: str | None = None,
+        receipt: str | None = None,
+        receipt_state: str | None = None,
+        exit_code: int | None = None,
+    ):
         with self.db:
-            self._transition(job_id, state, output, truncated, reason)
+            self._transition(
+                job_id,
+                state,
+                output,
+                truncated,
+                reason,
+                generation=generation,
+                worker_pid=worker_pid,
+                worker_start=worker_start,
+                worker_tag=worker_tag,
+                receipt=receipt,
+                receipt_state=receipt_state,
+                exit_code=exit_code,
+            )
 
     def visible(self):
         return self.db.execute("SELECT * FROM jobs WHERE forgotten=0 ORDER BY created_at").fetchall()
