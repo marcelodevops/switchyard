@@ -39,6 +39,34 @@ def wait_until(predicate, timeout: float = 15.0, interval: float = 0.02) -> None
     raise AssertionError("condition not met before timeout")
 
 
+def wait_for_receipt_evidence(path: Path, *, job_id: str | None = None,
+                              timeout: float = 15.0) -> receipt.Verdict:
+    """Wait until the writer *confirmed* the receipt, not until it is visible.
+
+    ``os.replace`` publishes the receipt's name before the directory entry behind
+    it is on disk, and the writer holds the publication lock for the rest of the
+    publication.  ``Path.exists()`` therefore returns true in a window where the
+    evidence is not durable yet: a single read taken there is ``unconfirmed`` and
+    can carry no parsed record at all, which is how ``record is not None`` used
+    to fail intermittently in these tests.
+
+    Polling the verdict instead of the name is what makes the wait sound: it can
+    only end on a state the writer confirmed (``ok``, or a confirmed rejection
+    such as ``stale``/``mismatched``), never on mere visibility.  Bounded by
+    ``wait_until``'s deadline; no fixed sleep is added.
+    """
+    verdict: receipt.Verdict | None = None
+
+    def confirmed() -> bool:
+        nonlocal verdict
+        verdict = receipt.validate(path, job_id=job_id)
+        return verdict.confirmed
+
+    wait_until(confirmed, timeout=timeout)
+    assert verdict is not None
+    return verdict
+
+
 def seed_job(harness, job_id: str, root: Path, *, state: str | None = None,
              reason: str = "seeded launch", launch_tag: str | None = "a" * 32,
              launch_generation: str | None = "seeded-generation",
@@ -462,6 +490,62 @@ def test_submission_waits_for_the_confirmation_instead_of_accepting_visibility(
     assert "error" not in publisher.outcome
 
 
+def test_waiting_for_receipt_evidence_polls_through_the_publication_window(
+    tmp_path, monkeypatch
+):
+    """Regression: tests waited for ``exists()``, which the rename satisfies early.
+
+    ``os.replace`` publishes the name while the writer still holds the
+    publication lock, so a read taken there is ``unconfirmed`` *and* carries no
+    parsed record - the intermittent ``assert None is not None`` these tests
+    used to fail with.  A wait for receipt evidence must only end on a verdict
+    the writer confirmed.
+    """
+    path = tmp_path / "receipts" / "awaited-evidence.json"
+    path.parent.mkdir(mode=0o700)
+    result: dict = {}
+
+    def await_it():
+        try:
+            result["verdict"] = wait_for_receipt_evidence(
+                path, job_id="awaited-evidence"
+            )
+        except BaseException as exc:  # noqa: BLE001 - reported to the test thread
+            result["error"] = exc
+
+    publisher = PausedPublish(monkeypatch, path, job_id="awaited-evidence")
+    with publisher:
+        # The rename already happened and every reader can see the file, but its
+        # directory entry is not durable and the writer still holds the lock.
+        assert path.exists()
+        midflight = receipt.validate(path, job_id="awaited-evidence", live=True)
+        assert midflight.state == receipt.UNCONFIRMED, midflight.state
+        assert midflight.receipt is None, (
+            "a read at name visibility can carry no parsed record at all"
+        )
+
+        polls = threading.Event()
+        seen = receipt.validate
+
+        def counting(*args, **kwargs):
+            verdict = seen(*args, **kwargs)
+            polls.set()
+            return verdict
+
+        monkeypatch.setattr(receipt, "validate", counting)
+        waiter = threading.Thread(target=await_it, daemon=True)
+        waiter.start()
+        assert polls.wait(30), "the wait never read the receipt at all"
+        assert "verdict" not in result, (
+            "a visible receipt ended the wait before its writer confirmed it"
+        )
+    waiter.join(30)
+    assert not waiter.is_alive()
+    assert "error" not in result, result.get("error")
+    assert "error" not in publisher.outcome, publisher.outcome.get("error")
+    assert result["verdict"].ok, result["verdict"].detail
+
+
 def test_receipt_validation_classifies_every_rejection(tmp_path):
     good = tmp_path / "good.json"
     record = receipt.write(
@@ -641,8 +725,7 @@ def test_verified_identity_without_a_receipt_is_not_adopted(
         argv=stub_argv("--lines", "1", "--hold", "30"),
     )
     try:
-        wait_until(lambda: path.exists())
-        record = receipt.validate(path, job_id=job_id).receipt
+        record = wait_for_receipt_evidence(path, job_id=job_id).receipt
         assert record is not None
         path.unlink()
         seed_job(
@@ -678,8 +761,7 @@ def test_mismatched_receipt_is_not_adopted_even_when_the_identity_verifies(
         argv=stub_argv("--lines", "1", "--hold", "30"),
     )
     try:
-        wait_until(lambda: path.exists())
-        record = receipt.validate(path, job_id=job_id).receipt
+        record = wait_for_receipt_evidence(path, job_id=job_id).receipt
         assert record is not None
         # Same pid and start token, different launch tag: a receipt from a
         # different launch must not be accepted for this row.
@@ -773,8 +855,9 @@ def test_receipt_disagreeing_with_the_persisted_launch_is_not_adopted(
         argv=stub_argv("--lines", "1", "--hold", "30"),
     )
     try:
-        wait_until(lambda: receipt.path_for(harness.state_dir, job_id).exists())
-        record = receipt.validate(receipt.path_for(harness.state_dir, job_id)).receipt
+        record = wait_for_receipt_evidence(
+            receipt.path_for(harness.state_dir, job_id)
+        ).receipt
         assert record is not None
         assert identity.ProcessIdentity(
             record.pid, record.start_token, tag
@@ -815,7 +898,9 @@ def test_legacy_record_without_launch_expectations_is_quarantined(
         argv=stub_argv("--lines", "1", "--hold", "30"),
     )
     try:
-        wait_until(lambda: receipt.path_for(harness.state_dir, job_id).exists())
+        # Confirmed evidence, so the supervisor judges the receipt's *content*
+        # (no launch expectations) rather than racing its publication.
+        wait_for_receipt_evidence(receipt.path_for(harness.state_dir, job_id))
         seed_job(harness, job_id, root, launch_tag=None, launch_generation=None)
         harness.start()
 
