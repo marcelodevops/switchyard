@@ -5,7 +5,7 @@ import json
 
 PROTOCOL_VERSION = 1
 MAX_REQUEST_BYTES = 128 * 1024
-OPERATIONS = frozenset({"ping", "targets", "list", "result", "submit", "wait", "stop"})
+OPERATIONS = frozenset({"ping", "targets", "list", "result", "acknowledge", "submit", "wait", "stop"})
 
 
 class ProtocolError(RuntimeError):

@@ -291,13 +291,27 @@ def build_server(bridge: DispatchBridge):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--workers", type=Path, required=True)
-    parser.add_argument("--workspaces", type=Path, required=True,
+    parser.add_argument("--workers", type=Path, required=False)
+    parser.add_argument("--workspaces", type=Path, required=False,
                         help="Operator-controlled TOML: [workspaces] alias = absolute Git worktree path")
     parser.add_argument("--state-db", type=Path,
                         default=Path.home() / ".local/state/switchyard/dispatch.sqlite3",
                         help="Private local SQLite journal; use the same path across restarts")
+    parser.add_argument("--supervisor-socket", type=Path, default=None,
+                        help="Opt-in: delegate to an external Switchyard supervisor socket (stateless mode)")
+    parser.add_argument("--supervisor-state-dir", type=Path, default=None,
+                        help="Opt-in supervisor state directory containing token and heartbeat")
     args = parser.parse_args()
+    if args.supervisor_socket is not None:
+        from .supervisor_mcp import main as supervisor_mcp_main
+
+        fwd = ["--supervisor-socket", str(args.supervisor_socket)]
+        if args.supervisor_state_dir is not None:
+            fwd.extend(["--supervisor-state-dir", str(args.supervisor_state_dir)])
+        supervisor_mcp_main(fwd)
+        return
+    if args.workers is None or args.workspaces is None:
+        parser.error("--workers and --workspaces are required unless --supervisor-socket is provided")
     with args.workspaces.open("rb") as stream:
         data = tomllib.load(stream)
     if set(data) != {"workspaces"} or not isinstance(data["workspaces"], dict):
