@@ -569,7 +569,7 @@ class Supervisor:
 
     def verify_launch_receipt(self, job_id: str, *, live: bool = True) -> receipt.Verdict:
         """Validate a job's receipt against its persisted launch tag and generation."""
-        row = self.store.db.execute("SELECT * FROM jobs WHERE job_id=?", (job_id,)).fetchone()
+        row = self.store.get(job_id)
         if row is None:
             raise ValueError(f"unknown job: {job_id}")
         verdict, _ = self._launch_evidence(row, live=live)
@@ -791,9 +791,7 @@ class Supervisor:
         except OutputStorageError:
             self.output_healthy = False
             self._output_failures.add(job_id)
-            row = self.store.db.execute(
-                "SELECT root, state FROM jobs WHERE job_id=?", (job_id,)
-            ).fetchone()
+            row = self.store.get(job_id)
             if row is not None:
                 self._reserve(Path(row["root"]), job_id)
                 if row["state"] not in UNRESOLVED_STATES:
@@ -840,9 +838,7 @@ class Supervisor:
                     except OutputStorageError:
                         self.output_healthy = False
                         self._output_failures.add(job_id)
-                        row = self.store.db.execute(
-                            "SELECT root, state FROM jobs WHERE job_id=?", (job_id,)
-                        ).fetchone()
+                        row = self.store.get(job_id)
                         if row is not None:
                             self._reserve(Path(row["root"]), job_id)
                             if row["state"] not in UNRESOLVED_STATES:
@@ -921,7 +917,7 @@ class Supervisor:
             f"launch receipt rejected ({verdict.state}): {verdict.detail};"
             f" {status}; launch not adopted, not replayed, workspace quarantined"
         )
-        current = self.store.db.execute("SELECT state FROM jobs WHERE job_id=?", (job_id,)).fetchone()
+        current = self.store.get(job_id)
         if current is None or current["state"] not in UNRESOLVED_STATES:
             self._persist_transition(
                 job_id,
@@ -957,22 +953,15 @@ class Supervisor:
                 raw_key = validate_idempotency_key(raw_key)
             except ValueError as exc:
                 raise ProtocolError("bad_request", str(exc)) from exc
-        selected = self.registry.get(worker)
-        if not isinstance(selected, CLI_WORKERS) or not selected.is_available():
-            raise ProtocolError("unknown_worker", "worker is not an available configured CLI worker")
-        root = self.config.workspaces.get(workspace)
-        if root is None:
-            raise ProtocolError("unknown_workspace", "workspace is not configured")
         if not self.journal_healthy:
             raise ProtocolError(
                 "journal_unavailable",
                 "journal write failed earlier; refusing new dispatch until restart",
             )
-        if not root.is_dir() or not (root / ".git").exists():
-            raise ProtocolError("invalid_workspace", "configured workspace is no longer valid")
 
-        # Resolve idempotent duplicates/conflicts BEFORE workspace_busy and capacity
-        # checks that only apply to creating a new job.
+        # Resolve idempotent duplicates/conflicts BEFORE worker availability,
+        # workspace validation, workspace_busy, and capacity checks that apply
+        # only to new execution.
         if raw_key is not None:
             try:
                 existing = self.store.idempotency_record(raw_key)
@@ -980,14 +969,6 @@ class Supervisor:
                 self.journal_healthy = False
                 raise ProtocolError("journal_unavailable", f"journal read failed: {exc}") from exc
             if existing is not None:
-                fp = request_fingerprint(
-                    worker=worker, workspace=workspace, root=root, prompt=prompt
-                )
-                if existing["request_fingerprint"] != fp:
-                    raise ProtocolError(
-                        "idempotency_conflict",
-                        f"idempotency_key {raw_key!r} already used with a different request",
-                    )
                 try:
                     job_row = self.store.get(existing["job_id"])
                 except (OSError, sqlite3.Error) as exc:
@@ -999,7 +980,36 @@ class Supervisor:
                         "journal_unavailable",
                         f"idempotency record references missing job {existing['job_id']!r}",
                     )
+                configured_root = self.config.workspaces.get(workspace)
+                if configured_root is not None:
+                    # If the workspace alias was remapped to a different root,
+                    # configured_root != job_row["root"] so fingerprint mismatches
+                    # and raises idempotency_conflict (never silently starting new work).
+                    replay_root: Path | str = configured_root
+                elif workspace == job_row["workspace"]:
+                    # Workspace alias was removed from config: preserve historical
+                    # replay for the exact original request.
+                    replay_root = job_row["root"]
+                else:
+                    replay_root = ""
+                fp = request_fingerprint(
+                    worker=worker, workspace=workspace, root=replay_root, prompt=prompt
+                )
+                if existing["request_fingerprint"] != fp:
+                    raise ProtocolError(
+                        "idempotency_conflict",
+                        f"idempotency_key {raw_key!r} already used with a different request",
+                    )
                 return self._replay_submit_response(job_row)
+
+        selected = self.registry.get(worker)
+        if not isinstance(selected, CLI_WORKERS) or not selected.is_available():
+            raise ProtocolError("unknown_worker", "worker is not an available configured CLI worker")
+        root = self.config.workspaces.get(workspace)
+        if root is None:
+            raise ProtocolError("unknown_workspace", "workspace is not configured")
+        if not root.is_dir() or not (root / ".git").exists():
+            raise ProtocolError("invalid_workspace", "configured workspace is no longer valid")
 
         holders = self._holders(root)
         if holders:
@@ -1102,7 +1112,7 @@ class Supervisor:
                 if not live_verified
                 else "the running process is not the process the receipt recorded"
             )
-            current = self.store.db.execute("SELECT state FROM jobs WHERE job_id=?", (job_id,)).fetchone()
+            current = self.store.get(job_id)
             if current is None or current["state"] not in UNRESOLVED_STATES:
                 self._persist_transition(
                     job_id,
@@ -1120,7 +1130,7 @@ class Supervisor:
                 " and its launch state is unknown (workspace quarantined)",
             )
 
-        current = self.store.db.execute("SELECT state FROM jobs WHERE job_id=?", (job_id,)).fetchone()
+        current = self.store.get(job_id)
         if (not self.journal_healthy) or (job_id in self.unpersisted_jobs):
             self.unpersisted_jobs.add(job_id)
             gone = await asyncio.to_thread(
@@ -1216,7 +1226,7 @@ class Supervisor:
                 eof_confirmed = False
 
             if not eof_confirmed or _group_exists(popen.pid):
-                current = self.store.db.execute("SELECT state FROM jobs WHERE job_id=?", (job_id,)).fetchone()
+                current = self.store.get(job_id)
                 if current is None or current["state"] not in UNRESOLVED_STATES:
                     self._persist_transition(
                         job_id,
@@ -1236,7 +1246,7 @@ class Supervisor:
                 self._output_failures.add(job_id)
 
             if job_id in self._output_failures:
-                current = self.store.db.execute("SELECT state FROM jobs WHERE job_id=?", (job_id,)).fetchone()
+                current = self.store.get(job_id)
                 if current is None or current["state"] not in UNRESOLVED_STATES:
                     self._persist_transition(
                         job_id,
@@ -1248,7 +1258,7 @@ class Supervisor:
                     )
                 return
 
-            current = self.store.db.execute("SELECT state FROM jobs WHERE job_id=?", (job_id,)).fetchone()
+            current = self.store.get(job_id)
             if current is not None and current["state"] in UNRESOLVED_STATES:
                 return
 
@@ -1306,7 +1316,8 @@ class Supervisor:
             row = self.store.get(job_id)
             if row is None or row["forgotten"]:
                 raise ProtocolError("unknown_job", "unknown job or invalid request")
-            if row["state"] not in ("queued", "running"):
+            effective_state, _, _ = self._effective_job_state(row)
+            if effective_state not in ("queued", "running"):
                 break
             task = self._monitor_tasks.get(job_id)
             remaining = deadline - time.monotonic()
@@ -1328,7 +1339,7 @@ class Supervisor:
         limit = require_optional_int(
             args, "limit", min_value=1, max_value=self.config.max_read_bytes
         )
-        row = self.store.db.execute("SELECT * FROM jobs WHERE job_id=?", (job_id,)).fetchone()
+        row = self.store.get(job_id)
         if row is None or row["forgotten"]:
             raise ProtocolError("unknown_job", "unknown job or invalid request")
         if forget and (
