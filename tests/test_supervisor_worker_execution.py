@@ -16,7 +16,7 @@ from unittest.mock import patch
 import pytest
 
 from switchyard.supervisor import (
-    ProtocolError, Supervisor, SupervisorClient, load_config, receipt,
+    OutputStorageError, ProtocolError, Supervisor, SupervisorClient, identity, load_config, receipt,
 )
 
 
@@ -398,5 +398,276 @@ def test_missing_binary_and_unhealthy_journal_fail_closed(tmp_path: Path) -> Non
             assert exc3.value.code == "journal_unavailable"
         finally:
             sup.close()
+    finally:
+        shutil.rmtree(state_dir, ignore_errors=True)
+
+
+def test_emoji_first_unicode_output_succeeds_cleanly(tmp_path: Path) -> None:
+    """Output starting with a multi-byte UTF-8 character must not fail metadata inspection."""
+    state_dir = _make_state_dir()
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    (workspace / ".git").mkdir()
+    worker_bin = _make_worker_script(
+        tmp_path / "worker_emoji.py",
+        "print('🚀 unicode-first-line', flush=True)\n",
+    )
+    workers_cfg = _write_workers_toml(tmp_path / "workers.toml", worker_bin)
+    cfg_path = _write_supervisor_toml(state_dir, workspace, workers_cfg)
+
+    try:
+        proc, client = _start_supervisor_proc(cfg_path, state_dir)
+        try:
+            sub = client.submit("fake-agy", "w1", "emoji")
+            res = client.wait(sub["job_id"], timeout_seconds=10.0)
+            assert res["state"] == "succeeded"
+            assert res["finalized"] is True
+            assert res["quarantined"] is False
+            assert "🚀 unicode-first-line" in res["output"]
+        finally:
+            _stop_proc(proc, client)
+    finally:
+        shutil.rmtree(state_dir, ignore_errors=True)
+
+
+def test_output_storage_error_during_launch_preserves_unknown_and_quarantine(tmp_path: Path) -> None:
+    """OutputStorageError before receipt acceptance must not be overwritten by running transition."""
+    import asyncio
+
+    state_dir = _make_state_dir()
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    (workspace / ".git").mkdir()
+    worker_bin = _make_worker_script(
+        tmp_path / "worker_early_out.py",
+        "import sys, time\n"
+        "sys.stdout.write('early output\\n')\n"
+        "sys.stdout.flush()\n"
+        "time.sleep(2.0)\n",
+    )
+    workers_cfg = _write_workers_toml(tmp_path / "workers.toml", worker_bin)
+    cfg_path = _write_supervisor_toml(state_dir, workspace, workers_cfg)
+
+    try:
+        sup = Supervisor(load_config(cfg_path))
+        try:
+            async def _run_case() -> str:
+                with patch.object(sup.output_store, "append", side_effect=OutputStorageError("disk full")):
+                    orig_await = sup._await_receipt
+
+                    async def _delayed_await(*args, **kwargs):
+                        deadline = time.monotonic() + 2.0
+                        while not sup._output_failures and time.monotonic() < deadline:
+                            await asyncio.sleep(0.02)
+                        return await orig_await(*args, **kwargs)
+
+                    with patch.object(sup, "_await_receipt", side_effect=_delayed_await):
+                        with pytest.raises(ProtocolError) as exc_info:
+                            await sup._submit({"worker": "fake-agy", "workspace": "w1", "prompt": "hi"})
+                        assert exc_info.value.code == "storage_unavailable"
+                rows = sup.store.visible()
+                assert len(rows) == 1
+                return rows[0]["job_id"]
+
+            job_id = asyncio.run(_run_case())
+            res = sup._result({"job_id": job_id})
+            assert res["state"] == "unknown"
+            assert res["quarantined"] is True
+            assert res["output_healthy"] is False
+            assert res["degraded"] is True
+            states = [h["state"] for h in res["history"]]
+            assert "running" not in states
+        finally:
+            sup.close()
+    finally:
+        shutil.rmtree(state_dir, ignore_errors=True)
+
+
+def test_reader_timeout_without_eof_never_finalizes_output(tmp_path: Path) -> None:
+    """If reader times out without confirmed EOF (e.g. escaped setsid writer), never finalize output."""
+    state_dir = _make_state_dir()
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    (workspace / ".git").mkdir()
+    escaped_pid_file = tmp_path / "escaped.pid"
+    worker_bin = _make_worker_script(
+        tmp_path / "worker_setsid_writer.py",
+        "import os, pathlib, subprocess, sys\n"
+        "p = subprocess.Popen(\n"
+        "    [sys.executable, '-c', 'import time; time.sleep(30)'],\n"
+        "    start_new_session=True,\n"
+        ")\n"
+        f"pathlib.Path({str(escaped_pid_file)!r}).write_text(str(p.pid))\n"
+        "print('leader exiting', flush=True)\n",
+    )
+    workers_cfg = _write_workers_toml(tmp_path / "workers.toml", worker_bin)
+    cfg_path = _write_supervisor_toml(state_dir, workspace, workers_cfg)
+
+    escaped_pid = None
+    try:
+        proc, client = _start_supervisor_proc(cfg_path, state_dir)
+        try:
+            sub = client.submit("fake-agy", "w1", "escaped writer")
+            res = client.wait(sub["job_id"], timeout_seconds=10.0)
+            escaped_pid = int(escaped_pid_file.read_text())
+            assert res["state"] == "unknown"
+            assert res["finalized"] is False
+            assert res["quarantined"] is True
+            assert "leader exiting" in res["output"]
+        finally:
+            _stop_proc(proc, client)
+    finally:
+        if escaped_pid:
+            try:
+                os.kill(escaped_pid, signal.SIGKILL)
+            except OSError:
+                pass
+        shutil.rmtree(state_dir, ignore_errors=True)
+
+
+def test_large_stdin_and_output_do_not_block_event_loop(tmp_path: Path) -> None:
+    """Large stdin delivery and large stdout output must keep supervisor ping responsive."""
+    state_dir = _make_state_dir()
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    (workspace / ".git").mkdir()
+    worker_bin = _make_worker_script(
+        tmp_path / "worker_stdio.py",
+        "import sys, time\n"
+        "time.sleep(0.2)\n"
+        "data = sys.stdin.read()\n"
+        "sys.stdout.write('ACK:' + str(len(data)) + '\\n')\n"
+        "sys.stdout.write('Y' * (128 * 1024))\n"
+        "sys.stdout.flush()\n",
+    )
+    workers_cfg = tmp_path / "workers.toml"
+    workers_cfg.write_text(
+        "\n".join([
+            "[[workers]]",
+            'name = "fake-codex"',
+            'kind = "codex"',
+            'capabilities = ["code"]',
+            f"bin_path = {json.dumps(str(worker_bin))}",
+            "timeout = 30",
+        ]) + "\n",
+        encoding="utf-8",
+    )
+    cfg_path = _write_supervisor_toml(
+        state_dir, workspace, workers_cfg, max_output_bytes=256 * 1024, default_read_bytes=64 * 1024
+    )
+
+    try:
+        proc, client = _start_supervisor_proc(cfg_path, state_dir)
+        try:
+            large_prompt = "P" * (24 * 1024)
+            sub = client.submit("fake-codex", "w1", large_prompt)
+            t0 = time.monotonic()
+            pong = client.ping(timeout=1.0)
+            assert (time.monotonic() - t0) < 0.8
+            assert pong["supervisor_generation"]
+
+            res = client.wait(sub["job_id"], timeout_seconds=10.0)
+            assert res["state"] == "succeeded"
+            assert res["finalized"] is True
+            assert f"ACK:{len(large_prompt)}" in res["output"]
+        finally:
+            _stop_proc(proc, client)
+    finally:
+        shutil.rmtree(state_dir, ignore_errors=True)
+
+
+def test_unverified_environment_tag_blocks_running_transition(tmp_path: Path) -> None:
+    """If observed environment tag cannot be verified, submit must reject and stay unknown/quarantined."""
+    import asyncio
+
+    state_dir = _make_state_dir()
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    (workspace / ".git").mkdir()
+    worker_bin = _make_worker_script(
+        tmp_path / "worker_tag.py",
+        "import time\ntime.sleep(5)\n",
+    )
+    workers_cfg = _write_workers_toml(tmp_path / "workers.toml", worker_bin)
+    cfg_path = _write_supervisor_toml(state_dir, workspace, workers_cfg)
+
+    try:
+        sup = Supervisor(load_config(cfg_path))
+        try:
+            with patch.object(identity, "environment_tag", return_value=None):
+                with pytest.raises(ProtocolError) as exc_info:
+                    asyncio.run(sup._submit({"worker": "fake-agy", "workspace": "w1", "prompt": "hi"}))
+                assert exc_info.value.code == "identity_unverified"
+            rows = sup.store.visible()
+            assert len(rows) == 1
+            res = sup._result({"job_id": rows[0]["job_id"]})
+            assert res["state"] == "unknown"
+            assert res["quarantined"] is True
+            assert "running" not in [h["state"] for h in res["history"]]
+        finally:
+            sup.close()
+    finally:
+        shutil.rmtree(state_dir, ignore_errors=True)
+
+
+def test_supervisor_crash_closes_stdout_pipe_and_exposes_uncaptured_output_limitation(tmp_path: Path) -> None:
+    """Documented P1.6b limitation: SIGKILLing supervisor closes pipe read end so post-crash writes hit EPIPE."""
+    state_dir = _make_state_dir()
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    (workspace / ".git").mkdir()
+    post_crash_gate = tmp_path / "post_crash.gate"
+    epipe_marker = tmp_path / "epipe.seen"
+    worker_bin = _make_worker_script(
+        tmp_path / "worker_pipe_crash.py",
+        "import pathlib, signal, sys, time\n"
+        "signal.signal(signal.SIGPIPE, signal.SIG_IGN)\n"
+        "sys.stdout.write('pre-crash\\n')\n"
+        "sys.stdout.flush()\n"
+        f"gate = pathlib.Path({str(post_crash_gate)!r})\n"
+        "deadline = time.monotonic() + 10.0\n"
+        "while not gate.exists() and time.monotonic() < deadline:\n"
+        "    time.sleep(0.02)\n"
+        "try:\n"
+        "    sys.stdout.write('post-crash-uncaptured\\n')\n"
+        "    sys.stdout.flush()\n"
+        "except BrokenPipeError:\n"
+        f"    pathlib.Path({str(epipe_marker)!r}).write_text('epipe')\n",
+    )
+    workers_cfg = _write_workers_toml(tmp_path / "workers.toml", worker_bin)
+    cfg_path = _write_supervisor_toml(state_dir, workspace, workers_cfg)
+
+    try:
+        proc, client = _start_supervisor_proc(cfg_path, state_dir)
+        sub = client.submit("fake-agy", "w1", "pipe crash")
+        job_id = sub["job_id"]
+
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            if "pre-crash" in client.result(job_id)["output"]:
+                break
+            time.sleep(0.02)
+
+        # SIGKILL supervisor while owning the worker's stdout pipe.
+        proc.kill()
+        proc.wait(timeout=5)
+
+        # Signal worker to attempt post-crash write -> receives BrokenPipeError (uncaptured).
+        post_crash_gate.write_text("go", encoding="utf-8")
+        deadline = time.monotonic() + 5.0
+        while not epipe_marker.exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert epipe_marker.read_text() == "epipe"
+
+        proc2, client2 = _start_supervisor_proc(cfg_path, state_dir)
+        try:
+            res = client2.result(job_id)
+            assert res["state"] == "unknown"
+            assert res["quarantined"] is True
+            assert res["finalized"] is False
+            assert "pre-crash" in res["output"]
+            assert "post-crash-uncaptured" not in res["output"]
+        finally:
+            _stop_proc(proc2, client2)
     finally:
         shutil.rmtree(state_dir, ignore_errors=True)
