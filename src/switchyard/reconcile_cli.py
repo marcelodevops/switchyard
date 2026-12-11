@@ -47,27 +47,52 @@ def reconcile_job(
 
     locks = WorkspaceLockStore()
     store = JobStore(state_db)
+    resolved_db = str(Path(state_db).expanduser().resolve(strict=False))
     try:
         existing_row = store.get(job_id)
         if existing_row is not None and existing_row["state"] == "reconciled":
             existing_root = Path(existing_row["root"]) if existing_row["root"] else None
-            stranded = locks.find_stranded_owner(
-                job_id=job_id, state_db=state_db, root=existing_root
+            expected_domain = (
+                existing_row["workspace_lock_domain"]
+                if "workspace_lock_domain" in existing_row.keys()
+                else None
             )
-            if stranded is not None:
+            owner_rec = (
+                locks.owner(existing_root, expected_lock_domain=expected_domain)
+                if existing_root is not None
+                else None
+            )
+            owner_ids = (
+                list(owner_rec.get("job_ids") or [owner_rec.get("job_id")])
+                if owner_rec is not None
+                else []
+            )
+            if (
+                owner_rec is not None
+                and owner_rec.get("state_db") == resolved_db
+                and job_id in owner_ids
+            ):
+                ws_id = str(owner_rec["workspace_id"])
+                domain = str(owner_rec.get("lock_domain") or expected_domain or "")
+                existing_audits = store.ownership_recoveries(job_id)
+                if not any(
+                    a.get("workspace_id") == ws_id and a.get("lock_domain") == domain
+                    for a in existing_audits
+                ):
+                    store.record_ownership_recovery(
+                        job_id,
+                        workspace_id=ws_id,
+                        lock_domain=domain,
+                        prior_state="reconciled",
+                        evidence=evidence,
+                        reason=reason,
+                    )
                 released = locks.release(
                     existing_root,
                     job_id,
                     state_db=state_db,
-                    workspace_id=str(stranded["workspace_id"]),
-                )
-                store.record_ownership_recovery(
-                    job_id,
-                    workspace_id=str(stranded["workspace_id"]),
-                    lock_domain=str(locks.lock_dir),
-                    prior_state="reconciled",
-                    evidence=evidence,
-                    reason=reason,
+                    workspace_id=ws_id,
+                    expected_lock_domain=expected_domain,
                 )
                 existing_rec = store.reconciliation(job_id) or {}
                 return {
@@ -89,12 +114,18 @@ def reconcile_job(
         row = store.get(job_id)
         if row is not None and row["root"]:
             ws_id = row["workspace_id"] if "workspace_id" in row.keys() else None
-            locks.release(
-                Path(row["root"]),
-                job_id,
-                state_db=state_db,
-                workspace_id=ws_id,
+            expected_domain = (
+                row["workspace_lock_domain"] if "workspace_lock_domain" in row.keys() else None
             )
+            row_root = Path(row["root"])
+            if expected_domain is not None or (row_root / ".git").is_dir():
+                locks.release(
+                    row_root,
+                    job_id,
+                    state_db=state_db,
+                    workspace_id=ws_id,
+                    expected_lock_domain=expected_domain,
+                )
         return {**record, "state": "reconciled", "verified": False}
     finally:
         store.close()
@@ -107,15 +138,13 @@ def recover_workspace_ownership(
     reason: str,
     *,
     confirm_worker_stopped: bool = False,
+    workspace: Path | None = None,
 ) -> dict:
     """Auditable operator recovery for stranded cross-supervisor workspace ownership.
 
-    Handles:
-    - Ownership acquired before JobStore creation (job missing from JobStore).
-    - Terminal job committed before ownership release (succeeded/failed).
-    - Reconciliation committed before ownership release (reconciled).
-
-    Rejects active or unresolved jobs; unresolved jobs must go through reconcile_job().
+    Persists recovery audit evidence BEFORE releasing ownership so an audit
+    failure never leaves a workspace silently released, and safely resumes an
+    interrupted release without duplicating audit records.
     """
     if type(confirm_worker_stopped) is not bool or not confirm_worker_stopped:
         raise ValueError("explicit operator attestation (--confirm-worker-stopped) is required")
@@ -128,6 +157,7 @@ def recover_workspace_ownership(
 
     locks = WorkspaceLockStore()
     store = JobStore(state_db)
+    resolved_db = str(Path(state_db).expanduser().resolve(strict=False))
     try:
         row = store.get(job_id)
         prior_state = row["state"] if row is not None else None
@@ -135,24 +165,61 @@ def recover_workspace_ownership(
             raise ValueError(
                 f"job in state {prior_state!r} must be reconciled before releasing workspace ownership"
             )
-        root = Path(row["root"]) if (row is not None and row["root"]) else None
-        stranded = locks.find_stranded_owner(job_id=job_id, state_db=state_db, root=root)
-        if stranded is None:
-            raise ValueError(f"no stranded workspace ownership found for job {job_id!r}")
-        ws_id = str(stranded["workspace_id"])
+        root = Path(row["root"]) if (row is not None and row["root"]) else workspace
+        if root is None:
+            raise ValueError(
+                f"workspace path is required to recover ownership for job {job_id!r}"
+            )
+        expected_domain = (
+            row["workspace_lock_domain"]
+            if (row is not None and "workspace_lock_domain" in row.keys())
+            else None
+        )
+        expected_ws_id = (
+            row["workspace_id"]
+            if (row is not None and "workspace_id" in row.keys())
+            else None
+        )
+        owner_rec = locks.owner(root, expected_lock_domain=expected_domain)
+        owner_ids = (
+            list(owner_rec.get("job_ids") or [owner_rec.get("job_id")])
+            if owner_rec is not None
+            else []
+        )
+        if (
+            owner_rec is None
+            or owner_rec.get("state_db") != resolved_db
+            or job_id not in owner_ids
+        ):
+            raise ValueError(f"no matching workspace ownership found for job {job_id!r}")
+        ws_id = str(owner_rec["workspace_id"])
+        domain = str(owner_rec["lock_domain"])
+        if expected_ws_id is not None and ws_id != expected_ws_id:
+            raise WorkspaceLockError(
+                f"persisted workspace_id {expected_ws_id!r} does not match owner record {ws_id!r}"
+            )
+        existing_audits = store.ownership_recoveries(job_id)
+        matching_audits = [
+            a for a in existing_audits
+            if a.get("workspace_id") == ws_id and a.get("lock_domain") == domain
+        ]
+        if matching_audits:
+            audit = matching_audits[-1]
+        else:
+            audit = store.record_ownership_recovery(
+                job_id,
+                workspace_id=ws_id,
+                lock_domain=domain,
+                prior_state=prior_state,
+                evidence=evidence,
+                reason=reason,
+            )
         released = locks.release(
             root,
             job_id,
             state_db=state_db,
             workspace_id=ws_id,
-        )
-        audit = store.record_ownership_recovery(
-            job_id,
-            workspace_id=ws_id,
-            lock_domain=str(locks.lock_dir),
-            prior_state=prior_state,
-            evidence=evidence,
-            reason=reason,
+            expected_lock_domain=domain,
         )
         return {**audit, "released": released}
     finally:
@@ -196,6 +263,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     rel = sub.add_parser("release-workspace", help="Recover and release stranded workspace ownership")
     rel.add_argument("--job-id", required=True, help="Target job ID")
+    rel.add_argument("--workspace", type=Path, default=None, help="Workspace path (required if job is absent from journal)")
     rel.add_argument("--evidence", required=True, help="Documented evidence from process/workspace inspection")
     rel.add_argument("--reason", required=True, help="Operator reason for releasing stranded ownership")
     rel.add_argument(
@@ -220,6 +288,7 @@ def main(argv: list[str] | None = None) -> int:
                 args.evidence,
                 args.reason,
                 confirm_worker_stopped=args.confirm_worker_stopped,
+                workspace=args.workspace,
             )
             print(json.dumps(result, indent=2))
             return 0
