@@ -451,20 +451,31 @@ def test_output_storage_error_during_launch_preserves_unknown_and_quarantine(tmp
     try:
         sup = Supervisor(load_config(cfg_path))
         try:
+            fixed_id = "11111111111111111111111111111111"
+            (sup.output_store.output_dir / f"{fixed_id}.log").mkdir(parents=True)
+
             async def _run_case() -> str:
-                with patch.object(sup.output_store, "append", side_effect=OutputStorageError("disk full")):
-                    orig_await = sup._await_receipt
+                from switchyard.supervisor import collector
+                import uuid
 
-                    async def _delayed_await(*args, **kwargs):
-                        deadline = time.monotonic() + 2.0
-                        while not sup._output_failures and time.monotonic() < deadline:
-                            await asyncio.sleep(0.02)
-                        return await orig_await(*args, **kwargs)
+                orig_await = sup._await_receipt
 
-                    with patch.object(sup, "_await_receipt", side_effect=_delayed_await):
-                        with pytest.raises(ProtocolError) as exc_info:
-                            await sup._submit({"worker": "fake-agy", "workspace": "w1", "prompt": "hi"})
-                        assert exc_info.value.code == "storage_unavailable"
+                async def _delayed_await(*args, **kwargs):
+                    deadline = time.monotonic() + 2.0
+                    while time.monotonic() < deadline:
+                        rec = collector.read_collector_record(sup.output_store.output_dir, fixed_id)
+                        if rec is not None and rec.get("status") == "storage_failed":
+                            break
+                        await asyncio.sleep(0.02)
+                    return await orig_await(*args, **kwargs)
+
+                with (
+                    patch("switchyard.supervisor.server.uuid.uuid4", return_value=uuid.UUID(hex=fixed_id)),
+                    patch.object(sup, "_await_receipt", side_effect=_delayed_await),
+                ):
+                    with pytest.raises(ProtocolError) as exc_info:
+                        await sup._submit({"worker": "fake-agy", "workspace": "w1", "prompt": "hi"})
+                    assert exc_info.value.code == "storage_unavailable"
                 rows = sup.store.visible()
                 assert len(rows) == 1
                 return rows[0]["job_id"]
@@ -474,6 +485,7 @@ def test_output_storage_error_during_launch_preserves_unknown_and_quarantine(tmp
             assert res["state"] == "unknown"
             assert res["quarantined"] is True
             assert res["output_healthy"] is False
+            assert res["output_incomplete"] is True
             assert res["degraded"] is True
             states = [h["state"] for h in res["history"]]
             assert "running" not in states
@@ -610,36 +622,33 @@ def test_unverified_environment_tag_blocks_running_transition(tmp_path: Path) ->
         shutil.rmtree(state_dir, ignore_errors=True)
 
 
-def test_supervisor_crash_closes_stdout_pipe_and_exposes_uncaptured_output_limitation(tmp_path: Path) -> None:
-    """Documented P1.6b limitation: SIGKILLing supervisor closes pipe read end so post-crash writes hit EPIPE."""
+def test_supervisor_crash_preserves_collector_and_worker_output_capture(tmp_path: Path) -> None:
+    """Collector and worker survive supervisor SIGKILL without EPIPE, capturing post-crash output."""
     state_dir = _make_state_dir()
     workspace = tmp_path / "ws"
     workspace.mkdir()
     (workspace / ".git").mkdir()
     post_crash_gate = tmp_path / "post_crash.gate"
-    epipe_marker = tmp_path / "epipe.seen"
+    done_marker = tmp_path / "worker.done"
     worker_bin = _make_worker_script(
         tmp_path / "worker_pipe_crash.py",
-        "import pathlib, signal, sys, time\n"
-        "signal.signal(signal.SIGPIPE, signal.SIG_IGN)\n"
+        "import pathlib, sys, time\n"
         "sys.stdout.write('pre-crash\\n')\n"
         "sys.stdout.flush()\n"
         f"gate = pathlib.Path({str(post_crash_gate)!r})\n"
         "deadline = time.monotonic() + 10.0\n"
         "while not gate.exists() and time.monotonic() < deadline:\n"
         "    time.sleep(0.02)\n"
-        "try:\n"
-        "    sys.stdout.write('post-crash-uncaptured\\n')\n"
-        "    sys.stdout.flush()\n"
-        "except BrokenPipeError:\n"
-        f"    pathlib.Path({str(epipe_marker)!r}).write_text('epipe')\n",
+        "sys.stdout.write('post-crash-captured\\n')\n"
+        "sys.stdout.flush()\n"
+        f"pathlib.Path({str(done_marker)!r}).write_text('done')\n",
     )
     workers_cfg = _write_workers_toml(tmp_path / "workers.toml", worker_bin)
     cfg_path = _write_supervisor_toml(state_dir, workspace, workers_cfg)
 
     try:
         proc, client = _start_supervisor_proc(cfg_path, state_dir)
-        sub = client.submit("fake-agy", "w1", "pipe crash")
+        sub = client.submit("fake-agy", "w1", "crash-independent")
         job_id = sub["job_id"]
 
         deadline = time.monotonic() + 5.0
@@ -648,25 +657,29 @@ def test_supervisor_crash_closes_stdout_pipe_and_exposes_uncaptured_output_limit
                 break
             time.sleep(0.02)
 
-        # SIGKILL supervisor while owning the worker's stdout pipe.
+        # SIGKILL supervisor while worker and collector are running.
         proc.kill()
         proc.wait(timeout=5)
 
-        # Signal worker to attempt post-crash write -> receives BrokenPipeError (uncaptured).
+        # Signal worker to write post-crash output and exit cleanly.
         post_crash_gate.write_text("go", encoding="utf-8")
         deadline = time.monotonic() + 5.0
-        while (not epipe_marker.exists() or epipe_marker.read_text() != "epipe") and time.monotonic() < deadline:
+        while (not done_marker.exists() or done_marker.read_text() != "done") and time.monotonic() < deadline:
             time.sleep(0.02)
-        assert epipe_marker.read_text() == "epipe"
+        assert done_marker.read_text() == "done"
 
         proc2, client2 = _start_supervisor_proc(cfg_path, state_dir)
         try:
+            deadline = time.monotonic() + 5.0
             res = client2.result(job_id)
+            while not res["finalized"] and time.monotonic() < deadline:
+                time.sleep(0.02)
+                res = client2.result(job_id)
             assert res["state"] == "unknown"
             assert res["quarantined"] is True
-            assert res["finalized"] is False
+            assert res["finalized"] is True
             assert "pre-crash" in res["output"]
-            assert "post-crash-uncaptured" not in res["output"]
+            assert "post-crash-captured" in res["output"]
         finally:
             _stop_proc(proc2, client2)
     finally:
@@ -674,8 +687,10 @@ def test_supervisor_crash_closes_stdout_pipe_and_exposes_uncaptured_output_limit
 
 
 def test_combined_output_and_journal_failure_reports_effective_unknown_across_read_paths(tmp_path: Path) -> None:
-    """Combined OutputStorageError + SQLite failure must report state=unknown, state_persisted=False, last_durable_state=queued."""
+    """Combined collector storage failure + SQLite failure must report state=unknown, state_persisted=False, last_durable_state=queued."""
     import asyncio
+    import uuid
+    from switchyard.supervisor import collector
 
     state_dir = _make_state_dir()
     workspace = tmp_path / "ws"
@@ -694,17 +709,23 @@ def test_combined_output_and_journal_failure_reports_effective_unknown_across_re
     try:
         sup = Supervisor(load_config(cfg_path))
         try:
+            fixed_id = "22222222222222222222222222222222"
+            (sup.output_store.output_dir / f"{fixed_id}.log").mkdir(parents=True)
+
             async def _run_case() -> str:
                 orig_await = sup._await_receipt
 
                 async def _delayed_await(*args, **kwargs):
                     deadline = time.monotonic() + 2.0
-                    while not sup._output_failures and time.monotonic() < deadline:
+                    while time.monotonic() < deadline:
+                        rec = collector.read_collector_record(sup.output_store.output_dir, fixed_id)
+                        if rec is not None and rec.get("status") == "storage_failed":
+                            break
                         await asyncio.sleep(0.02)
                     return await orig_await(*args, **kwargs)
 
                 with (
-                    patch.object(sup.output_store, "append", side_effect=OutputStorageError("disk full")),
+                    patch("switchyard.supervisor.server.uuid.uuid4", return_value=uuid.UUID(hex=fixed_id)),
                     patch.object(sup.store, "transition", side_effect=sqlite3.OperationalError("journal io error")),
                     patch.object(sup, "_await_receipt", side_effect=_delayed_await),
                 ):
@@ -728,6 +749,7 @@ def test_combined_output_and_journal_failure_reports_effective_unknown_across_re
 
                 assert res["journal_healthy"] is False
                 assert res["output_healthy"] is False
+                assert res["output_incomplete"] is True
                 assert res["degraded"] is True
                 assert listed["journal_healthy"] is False
                 return job_id
