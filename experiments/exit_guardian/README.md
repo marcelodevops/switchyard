@@ -1,4 +1,4 @@
-# P1.6c.3a/3b research: durable worker exit evidence
+# P1.6c.3a/3b/3c research: durable worker exit evidence
 
 Isolated research prototype for the question ADR-P1 leaves open:
 
@@ -20,6 +20,19 @@ is a measurement of one design, not a migration.
 > termination observed by `waitpid`, and a noiselessly dead child produces an
 > `ambiguous` exec record and an `unknown` verdict with the witnessed
 > termination preserved. See *How execution and termination are distinguished*.
+>
+> **P1.6c.3c durability corrections.** A second review reproduced two defects.
+> (1) *Publication race*: during the confirmation's own directory fsync, a
+> reader saw the record *and* a matching confirmation and returned `ok`, even
+> though a failing fsync then made the writer unlink both. Publication is now
+> coordinated with the same writer/reader `flock` and confirmation protocol as
+> the supervisor receipt prototype, so a reader can never accept a record its
+> writer is still able to revoke. (2) *Unavailable process state*:
+> `identity.is_running()` answered `True` when `state(pid)` returned `None`, so a
+> blind liveness probe could confirm execution. It now fails closed — an
+> unreadable state is never a positive witness — which keeps the outcome
+> `unknown` instead of inventing one. See *Records* and *Deliberate
+> limitations*.
 
 ## What is demonstrated
 
@@ -77,6 +90,24 @@ evidence is append-only), directory `fsync`ed, then `<name>.commit` written and
 a confirmation that describes those bytes. Visibility is not durability, and a
 writer that fails a step removes what it wrote instead of leaving evidence a
 crash could revoke.
+
+Confirmation alone is still a window: while the writer is inside the
+confirmation's own directory fsync, a reader sees the record *and* a matching
+confirmation, and a failed fsync then revokes both. Publication is therefore
+also **coordinated**, exactly as in `experiments/supervisor/receipt.py`:
+
+- the writer holds an exclusive `flock` on `<directory>/.publish.lock` for the
+  whole publication and drops it only after the record and its confirmation are
+  on disk, or after removing what it could not confirm;
+- readers take a shared lock with a 20 ms budget. A publication in flight is
+  answered `unconfirmed`, never `ok`; a free lock means "nothing is being
+  published right now";
+- the kernel drops a `flock` when its holder dies, which is what makes the
+  coordination crash-safe: a writer killed before confirming leaves a visible
+  record with no (or a stale) confirmation, and that stays `unconfirmed`.
+
+So reading evidence creates `<directory>/.publish.lock` (a lock file, never a
+record); resolution stays read-only with respect to evidence.
 
 ### How execution and termination are distinguished
 
@@ -143,6 +174,11 @@ refusal is still a claim, and only the expectation can authorize a claim.
 
 The guardian's own liveness is a kernel start-token comparison, so "alive" is
 never inferred from a pid or from `kill(pid, 0)` alone; a zombie counts as gone.
+`identity.is_running()` fails closed: when the process state cannot be read at
+all — `ps`/`procfs` refused, or a process this user may not inspect — the answer
+is `False`. "I cannot see it" is never a positive execution witness, so the same
+blind state that used to confirm a pre-exec death now produces `ambiguous` and
+an `unknown` verdict.
 
 ## Verdicts
 
@@ -201,6 +237,10 @@ statuses. No model, network, Pipebridge or AI CLI is involved.
 | `test_a_killed_guardian_leaves_the_outcome_unknown` | killing the guardian while the worker runs yields `unknown`, even with a growing log |
 | `test_resolution_never_replays_and_does_not_rewrite_evidence` | resolving twice returns the same verdict and writes nothing; a second launch of the job is refused |
 | `test_missing_expectation_is_unknown_not_success` | nothing to bind to resolves to `unknown` and writes nothing |
+| `test_a_reader_never_accepts_evidence_mid_publication` | a writer paused in front of the confirmation fsync has published both files, and the reader still reports `unconfirmed`; it becomes `ok` only after the writer finishes |
+| `test_a_confirmation_fsync_failure_leaves_no_evidence` | when that fsync fails, the record the reader refused is removed by its writer and the result is `missing` |
+| `test_unavailable_process_state_is_not_liveness` | `state() -> None` makes `is_running()` and `same_process()` false, never true |
+| `test_pre_exec_death_with_unavailable_liveness_stays_unknown` | a child killed before `execve` while the liveness witness is blind stays `ambiguous`/`unknown` instead of being confirmed by the unavailable state |
 
 ## Architecture tradeoffs
 
@@ -218,10 +258,11 @@ statuses. No model, network, Pipebridge or AI CLI is involved.
   the P1.4b launch receipt.
 - **Append-only evidence grows.** One small directory per job (~1 KiB), never
   pruned. This is audit evidence, not cache.
-- **Resolution is cheap and offline.** No lock is needed: there is exactly one
-  writer per record name, names are never reused, and a partial publication is
-  rejected by the missing confirmation. The resolver can run while everything
-  else is running.
+- **Resolution is cheap and offline.** The resolver takes only a shared
+  `flock` for the duration of one file read (20 ms budget) and needs no
+  supervisor. There is exactly one writer per record name and names are never
+  reused, so the lock only has to exclude a publication in flight; the resolver
+  can still run while everything else is running, waiting at most one read.
 - **The cheapest correct answer to "did it succeed?" is now a file read**, not a
   liveness poll: `resolve.py` cannot return `succeeded` from a live process, an
   EOF, or a zero-length output file.
@@ -252,12 +293,24 @@ statuses. No model, network, Pipebridge or AI CLI is involved.
 - **Confirmed execution can still be a lie on a hostile host.** Only the two
   witnesses above are used, and both are kernel wait statuses or liveness, so
   they cannot be forged by writing to the log. They can, however, be defeated by
-  a same-uid process racing the guardian; the trust boundary is unchanged.
+  a same-uid process racing the guardian; the trust boundary is unchanged. A
+  same-uid process can also take the publication lock (denial of availability),
+  which makes a read `unconfirmed` for its duration — never `ok`.
 - **`ambiguous` needs a kill to be produced deterministically.** The tests use
   `SWITCHYARD_EXIT_TEST_PREEXEC_KILL`, a child-side hook that makes the forked
   child kill itself immediately before `execve`, so the ambiguous path is
   exercised by construction instead of a race. It is inert when unset and only
-  read in the child.
+  read in the child. The blind-liveness regression uses
+  `SWITCHYARD_EXIT_TEST_UNAVAILABLE_STATE`, which makes `identity.state()` answer
+  `None` in the process that reads it; unset, it has no effect. Both exist
+  because the real conditions (a pre-exec kill, an unreadable `ps`/`procfs`
+  answer) cannot be forced portably without them.
+- **A blind host is treated as dead, not alive.** With an unavailable process
+  state, a worker that is in fact running is classified from its wait status
+  when it exits (confirmed if it exits normally, `ambiguous` if it is
+  signalled). That is the conservative direction: the guardian may report
+  `unknown` where a better witness would have confirmed execution, and never the
+  reverse.
 - **The guardian itself is a single point of failure for *evidence*.** Its
   `SIGKILL` makes the outcome permanently unknown (tested). Making that
   recoverable needs a second independent observer or a kernel facility, which

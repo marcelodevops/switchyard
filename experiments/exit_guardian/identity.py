@@ -18,6 +18,11 @@ import subprocess
 
 SYSTEM = platform.system()
 
+#: Test-only: pretend the host will not report a process state, so the
+#: fail-closed liveness path is exercised deterministically.  Read at call time;
+#: unset means no effect.
+UNAVAILABLE_STATE_ENV = "SWITCHYARD_EXIT_TEST_UNAVAILABLE_STATE"
+
 
 class UnsupportedPlatform(RuntimeError):
     """Raised when the host cannot provide a kernel start token."""
@@ -77,9 +82,12 @@ def state(pid: int, *, system: str | None = None) -> str | None:
     ``kill(pid, 0)`` succeeds for a zombie, and a zombie is not a live
     process: its outcome has already been decided and only its parent's
     ``waitpid`` is outstanding.  Callers that ask "is this still running?"
-    must not be answered yes by a zombie.
+    must not be answered yes by a zombie.  ``None`` means "the state could not be
+    read", which is not a positive observation.
     """
     if not isinstance(pid, int) or pid <= 0:
+        return None
+    if os.environ.get(UNAVAILABLE_STATE_ENV):
         return None
     system = system or SYSTEM
     if system == "Darwin":
@@ -113,16 +121,22 @@ _DEAD_STATES = frozenset({"Z", "X", "x"})
 
 
 def is_running(pid: int) -> bool:
-    """Cheap liveness probe.  Deliberately not proof of identity."""
+    """Cheap liveness probe.  Deliberately not proof of identity.
+
+    Fails closed.  ``True`` asserts that the kernel reports the process as alive
+    and not a zombie; if the state cannot be read at all - a ``ps``/``procfs``
+    failure, or a process this user may not inspect - the answer is ``False``.
+    "I cannot see it" is not a positive observation, and callers use this as an
+    execution witness, so an unavailable state must never answer "yes".
+    """
     if not isinstance(pid, int) or pid <= 0:
         return False
     try:
         os.kill(pid, 0)
-    except ProcessLookupError:
+    except OSError:  # no such process, or one we are not allowed to inspect
         return False
-    except PermissionError:
-        return True
-    return state(pid) not in _DEAD_STATES
+    current = state(pid)
+    return current is not None and current not in _DEAD_STATES
 
 
 def same_process(pid: int, token: str) -> bool:

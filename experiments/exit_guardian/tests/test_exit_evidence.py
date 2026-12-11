@@ -12,6 +12,7 @@ import os
 import signal
 import subprocess
 import sys
+import threading
 import time
 
 import pytest
@@ -238,6 +239,56 @@ def test_a_child_killed_before_execve_is_not_execution_evidence(state_dir, tmp_p
     assert exit_payload["killed_by_guardian"] is False
 
 
+def test_pre_exec_death_with_unavailable_liveness_stays_unknown(state_dir, tmp_path):
+    """Regression: an unavailable process state used to answer "alive".
+
+    ``identity.state`` returning ``None`` (``ps``/``procfs`` refused, or a
+    process this user may not inspect) used to fall through the zombie check as
+    ``True``.  Here the child dies before ``execve`` *and* no state is available:
+    the same situation the earlier test covers, but with the liveness witness
+    blind.  A blind witness must not confirm execution.
+    """
+    job_id = "job-preexec-blind"
+    marker = tmp_path / "marker"
+    worker = stub_argv("--lines", "1", "--marker", str(marker))
+    launch.prepare(
+        state_dir, job_id=job_id, launch_tag="a" * 32,
+        launch_generation="generation-1", worker_argv=worker,
+    )
+    completed = _run_guardian(
+        state_dir, job_id, worker,
+        extra_env={
+            guardian.PREEXEC_KILL_ENV: "9",
+            identity.UNAVAILABLE_STATE_ENV: "1",
+        },
+    )
+    assert completed.returncode == 0, completed.stderr
+    assert not marker.exists(), "the worker command must never have run"
+
+    exec_payload = wait_record(state_dir, job_id, evidence.KIND_EXEC)
+    assert exec_payload["execve"] == evidence.EXECVE_AMBIGUOUS
+    assert exec_payload["basis"] == evidence.BASIS_CHILD_SIGNALLED
+
+    resolution = resolve.resolve(state_dir, job_id)
+    assert resolution.state == resolve.UNKNOWN, resolution
+    assert resolution.resolved is False
+    assert resolution.execve == evidence.EXECVE_AMBIGUOUS
+    assert resolution.exit_code is None
+    assert resolution.signal is None
+
+
+def test_unavailable_process_state_is_not_liveness(monkeypatch):
+    """``state()`` answering ``None`` is "I cannot see it", never "it is alive"."""
+    pid = os.getpid()
+    token = identity.start_token(pid)
+    assert identity.is_running(pid), "the probe must work before it is blinded"
+    assert identity.same_process(pid, token)
+
+    monkeypatch.setattr(identity, "state", lambda pid, system=None: None)
+    assert identity.is_running(pid) is False
+    assert identity.same_process(pid, token) is False
+
+
 def test_ambiguous_execution_keeps_the_signal_but_resolves_unknown(
     state_dir, tmp_path
 ):
@@ -443,3 +494,103 @@ def test_missing_expectation_is_unknown_not_success(state_dir):
     assert resolution.state == resolve.UNKNOWN
     assert "expectation" in resolution.detail
     assert not list(state_dir.rglob("*.json")), "resolving must not write evidence"
+
+
+class _PausedPublication:
+    """Run one evidence publication in a thread, stopped at a directory fsync.
+
+    The pause is a barrier, not a sleep: the test thread learns that the writer
+    reached the fsync before it reads anything, so what it observes is exactly
+    the window this protocol has to close.  Stage 1 is the record's own fsync
+    (name visible, no confirmation); stage 2 is the confirmation's (record and
+    confirmation both visible while the writer can still revoke them).
+    """
+
+    def __init__(self, monkeypatch, path, *, stage: int = 2, fail: bool = False):
+        self.path = path
+        self.directory = path.parent
+        self.stage = stage
+        self.fail = fail
+        self.calls = 0
+        self.entered = threading.Event()
+        self.release = threading.Event()
+        self.payload = {
+            "version": evidence.VERSION, "kind": evidence.KIND_EXIT,
+            "note": "paused-publication",
+        }
+        self.outcome: dict = {}
+        self._real = evidence._fsync_dir
+        monkeypatch.setattr(evidence, "_fsync_dir", self._paused)
+
+    def _paused(self, directory):
+        if directory == self.directory:
+            self.calls += 1
+            if self.calls == self.stage and not self.entered.is_set():
+                self.entered.set()
+                assert self.release.wait(30), "the test never released the writer"
+                if self.fail:
+                    raise evidence.EvidenceError("injected directory fsync failure")
+        return self._real(directory)
+
+    def __enter__(self):
+        self.thread = threading.Thread(target=self._publish, daemon=True)
+        self.thread.start()
+        assert self.entered.wait(30), "the writer never reached the directory fsync"
+        return self
+
+    def _publish(self):
+        try:
+            self.outcome["payload"] = evidence.write(self.path, self.payload)
+        except BaseException as exc:  # noqa: BLE001 - reported to the test thread
+            self.outcome["error"] = exc
+
+    def __exit__(self, *exc_info):
+        self.release.set()
+        self.thread.join(30)
+        return False
+
+
+def test_a_reader_never_accepts_evidence_mid_publication(state_dir, monkeypatch):
+    """Regression: the confirmation was visible before its fsync was durable.
+
+    A writer paused in front of the confirmation's directory fsync has already
+    published both the record and a matching confirmation, so validation by
+    content alone says "yes" - and then the fsync fails and the writer removes
+    both.  The publication lock is what keeps a reader out of that window.
+    """
+    job_id = "job-visible-early"
+    path = evidence.exit_path(state_dir, job_id)
+    publication = _PausedPublication(monkeypatch, path, stage=2)
+    with publication:
+        assert path.exists()
+        assert evidence.commit_path(path).exists(), (
+            "the pause is meant to be after the confirmation was published"
+        )
+        mid = evidence.read(path, kind=evidence.KIND_EXIT)
+        assert mid.state == evidence.UNCONFIRMED, mid
+        assert not mid.ok
+        assert mid.payload is None, "unconfirmed bytes are not evidence"
+        assert "publish" in mid.detail
+
+    assert "error" not in publication.outcome, publication.outcome.get("error")
+    settled = evidence.read(path, kind=evidence.KIND_EXIT)
+    assert settled.state == evidence.OK, settled
+    assert settled.payload == publication.payload
+
+
+def test_a_confirmation_fsync_failure_leaves_no_evidence(state_dir, monkeypatch):
+    """When the confirmation's fsync fails the writer revokes both files, and no
+    reader may have accepted them in the meantime."""
+    job_id = "job-revoked"
+    path = evidence.exit_path(state_dir, job_id)
+    publication = _PausedPublication(monkeypatch, path, stage=2, fail=True)
+    with publication:
+        assert path.exists() and evidence.commit_path(path).exists()
+        assert evidence.read(path, kind=evidence.KIND_EXIT).state == evidence.UNCONFIRMED
+
+    assert isinstance(publication.outcome.get("error"), evidence.EvidenceError), (
+        publication.outcome
+    )
+    assert not path.exists(), "an unconfirmable record must be removed"
+    assert not evidence.commit_path(path).exists()
+    assert evidence.read(path, kind=evidence.KIND_EXIT).state == evidence.MISSING
