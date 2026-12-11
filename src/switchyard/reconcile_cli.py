@@ -19,6 +19,7 @@ import sys
 
 from .dispatch_tools import MAX_EVIDENCE, MAX_REASON
 from .job_store import JobStore, RECONCILIATION_DECISIONS
+from .workspace_lock import WorkspaceLockError, WorkspaceLockStore
 
 DEFAULT_STATE_DB = Path.home() / ".local/state/switchyard/dispatch.sqlite3"
 
@@ -31,6 +32,7 @@ def reconcile_job(
     reason: str,
     *,
     confirm_worker_stopped: bool = False,
+    workspace_lock_dir: Path | None = None,
 ) -> dict:
     """Validate operator inputs and atomically reconcile an unresolved job."""
     if type(confirm_worker_stopped) is not bool or not confirm_worker_stopped:
@@ -53,6 +55,11 @@ def reconcile_job(
             reason,
             confirm_worker_stopped=confirm_worker_stopped,
         )
+        row = store.get(job_id)
+        if row is not None and row["root"]:
+            WorkspaceLockStore(workspace_lock_dir).release(
+                Path(row["root"]), job_id, state_db=state_db
+            )
         return {**record, "state": "reconciled", "verified": False}
     finally:
         store.close()
@@ -77,6 +84,12 @@ def build_parser() -> argparse.ArgumentParser:
         type=Path,
         default=DEFAULT_STATE_DB,
         help="Private local SQLite journal path",
+    )
+    parser.add_argument(
+        "--workspace-lock-dir",
+        type=Path,
+        default=None,
+        help="Optional cross-supervisor workspace lock directory",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -109,10 +122,11 @@ def main(argv: list[str] | None = None) -> int:
             args.evidence,
             args.reason,
             confirm_worker_stopped=args.confirm_worker_stopped,
+            workspace_lock_dir=args.workspace_lock_dir,
         )
         print(json.dumps(result, indent=2))
         return 0
-    except ValueError as exc:
+    except (ValueError, WorkspaceLockError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
 
