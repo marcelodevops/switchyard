@@ -10,12 +10,19 @@ guardian in a new session (so neither survives the other), and the guardian:
    possible and the worker is never started;
 2. records a durable **launch** record with its own ``(pid, start_token)``;
 3. forks the worker in its own process group and watches an exec-status pipe
-   (close-on-exec): EOF means ``execve`` succeeded, an errno written by the
-   child means the worker command could not be executed;
-4. records a durable **exec** record (success / refusal / unobserved);
+   (close-on-exec).  An errno written by the child means the worker command
+   could not be executed.  EOF on its own proves nothing: a child killed
+   before ``execve`` closes the pipe exactly as ``execve`` does;
+4. *confirms* the exec from an independent witness - the pipe closed while the
+   child was still alive (only a successful ``execve`` closes it without the
+   process dying), or the child exited normally (a pre-exec child can only ever
+   exit ``127``, and only after reporting an errno on the pipe).  When neither
+   holds, the exec record says ``ambiguous`` rather than guessing;
 5. ``waitpid``s the worker and records a durable **exit** record distinguishing
    a normal exit (with its status) from signal termination (with its signal and
-   core-dump flag), plus the worker log size observed at exit.
+   core-dump flag), plus the worker log size observed at exit.  The exit record
+   is written even when the exec is ambiguous: the termination really was
+   witnessed, it just cannot be attributed to a worker task.
 
 Only the guardian ever calls ``waitpid`` for the worker, and it outlives the
 supervisor, so the exit outcome is recorded even when the supervisor is
@@ -63,6 +70,19 @@ EXIT_EXEC_REFUSED = 127
 #: How long the guardian waits for the child to exec or report an errno.  Both
 #: happen in microseconds; this only bounds a pathological child.
 EXEC_WAIT_SECONDS = 10.0
+
+# What the exec-status pipe showed.  Only ``_EXEC_REFUSED`` and ``_EXEC_UNREADABLE``
+# describe the child's own report; ``_EXEC_CLOSED`` is EOF and therefore needs
+# corroboration from the wait status or from the child still being alive.
+_EXEC_CLOSED = "closed"
+_EXEC_REFUSED = "refused"
+_EXEC_UNREADABLE = "unreadable"
+_EXEC_TIMEOUT = "timeout"
+
+#: Test-only: makes the forked child kill itself in the fork->execve window, so
+#: the ambiguous-evidence path is exercised by a deterministic test instead of a
+#: race.  Read in the child, never in the guardian; unset means no effect.
+PREEXEC_KILL_ENV = "SWITCHYARD_EXIT_TEST_PREEXEC_KILL"
 
 
 def argv_digest(argv: list[str]) -> str:
@@ -158,6 +178,19 @@ def _preflight(config: Config, digest: str) -> str | None:
     return None
 
 
+def _maybe_test_preexec_kill() -> None:
+    """Simulate an external kill in the fork->execve window (tests only)."""
+    raw = os.environ.get(PREEXEC_KILL_ENV)
+    if not raw:
+        return
+    try:
+        number = int(raw)
+    except ValueError:
+        return
+    os.kill(os.getpid(), number)
+    time.sleep(5)  # unreachable unless the signal is ignored or handled
+
+
 def _child(argv: list[str], log_fd: int, exec_fd: int) -> None:
     """Runs in the forked child: own process group, log, then ``execve``."""
     try:
@@ -166,6 +199,9 @@ def _child(argv: list[str], log_fd: int, exec_fd: int) -> None:
         os.dup2(log_fd, 2)
         if log_fd > 2:
             os.close(log_fd)
+        # Last pre-exec statement: dying here closes the pipe without writing,
+        # which is exactly the ambiguity the guardian must not resolve as exec.
+        _maybe_test_preexec_kill()
         os.execvpe(argv[0], argv, os.environ)
     except BaseException as exc:  # only reachable before a successful exec
         code = getattr(exc, "errno", None) or 0
@@ -178,13 +214,18 @@ def _child(argv: list[str], log_fd: int, exec_fd: int) -> None:
 
 
 def _await_exec(exec_fd: int, timeout: float) -> tuple[str, int | None]:
-    """Read the exec-status pipe without ever blocking for longer than ``timeout``."""
+    """Read the exec-status pipe without ever blocking for longer than ``timeout``.
+
+    Both facts this can produce are ``closed`` (EOF, with or without an errno
+    report) and ``timeout``.  ``closed`` is deliberately *not* called success:
+    the child could have died before it ever reached ``execve``.
+    """
     buffer = b""
     deadline = time.monotonic() + timeout
     while True:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
-            return "unknown", None
+            return _EXEC_TIMEOUT, None
         ready, _, _ = select.select([exec_fd], [], [], min(0.05, remaining))
         if not ready:
             continue
@@ -195,12 +236,11 @@ def _await_exec(exec_fd: int, timeout: float) -> tuple[str, int | None]:
         if b"\n" in buffer:
             break
     if not buffer:
-        # Close-on-exec: EOF without data means the worker argv was executed.
-        return "ok", None
+        return _EXEC_CLOSED, None
     try:
-        return "refused", int(buffer.split(b"\n", 1)[0])
+        return _EXEC_REFUSED, int(buffer.split(b"\n", 1)[0])
     except ValueError:
-        return "unknown", None
+        return _EXEC_UNREADABLE, None
 
 
 def _waitpid(pid: int) -> int | None:
@@ -226,6 +266,27 @@ def _termination(status: int | None) -> dict:
             "core_dumped": bool(os.WCOREDUMP(status)),
         }
     return {"outcome": "unwitnessed", "detail": "the wait status was not decodable"}
+
+
+def _errno_name(number: int | None) -> str | None:
+    if number is None:
+        return None
+    return errno_module.errorcode.get(number, str(number))
+
+
+def _exec_record(config: Config, *, guardian: dict, execve: str, basis: str,
+                 errno: int | None, worker: dict | None) -> dict:
+    """The exec boundary alone: what was confirmed, and on what witness."""
+    payload = _envelope(config, evidence.KIND_EXEC)
+    payload.update({
+        "guardian": guardian,
+        "execve": execve,
+        "basis": basis,
+        "errno": errno,
+        "errno_name": _errno_name(errno),
+        "worker": worker,
+    })
+    return payload
 
 
 def _write(config: Config, path: Path, payload: dict) -> bool:
@@ -313,53 +374,92 @@ def main(argv: list[str]) -> int:
         _child(argv, log_fd, exec_w)
     os.close(exec_w)
     os.close(log_fd)
-    exec_state, child_errno = _await_exec(exec_r, EXEC_WAIT_SECONDS)
+    observed, child_errno = _await_exec(exec_r, EXEC_WAIT_SECONDS)
     os.close(exec_r)
-    if exec_state == "unknown":
-        # Nothing is known about the child, so it must not be left running
-        # unowned; bounding this wait is the whole point of the timeout.
-        try:
-            os.kill(pid, 9)
-        except OSError:
-            pass
     worker = identity.capture(pid)
-    exec_record = _envelope(config, evidence.KIND_EXEC)
-    exec_record.update({
-        "guardian": guardian,
-        "execve": exec_state,
-        "errno": child_errno,
-        "errno_name": (
-            errno_module.errorcode.get(child_errno, str(child_errno))
-            if child_errno is not None else None
-        ),
-        "worker": worker,
-    })
-    exec_durable = _write(
-        config, evidence.exec_path(config.state_dir, config.job_id), exec_record
-    )
-    if exec_state != "ok":
-        # The worker task never began, so its "exit" is the launcher child's and
-        # proves nothing about the job.  Reap it and let the exec record be the
-        # terminal evidence; writing an exit record here would be a
-        # contradiction, not more information.
+    killed_by_guardian = False
+    status: int | None
+
+    if observed in (_EXEC_REFUSED, _EXEC_UNREADABLE):
+        # The child reported an error, so ``execve`` raised and the worker task
+        # never began.  Its "exit" is the launcher child's and proves nothing
+        # about the job: reap it silently and let the exec record be the
+        # terminal evidence.  An exit record here would be a contradiction, not
+        # more information.
         _waitpid(pid)
-        exit_durable = True
-    else:
-        status = _waitpid(pid)
-        exit_record = _envelope(config, evidence.KIND_EXIT)
-        exit_record.update({
-            "guardian": guardian,
-            "worker": worker,
-            "termination": _termination(status),
-            "worker_log_bytes": _log_bytes(config.worker_log),
-        })
-        exit_durable = _write(
-            config, evidence.exit_path(config.state_dir, config.job_id), exit_record
+        if observed == _EXEC_REFUSED:
+            execve, basis = evidence.EXECVE_REFUSED, evidence.BASIS_ERRNO_REPORTED
+        else:
+            execve, basis = (
+                evidence.EXECVE_AMBIGUOUS,
+                evidence.BASIS_UNREADABLE_EXEC_STATUS,
+            )
+        durable = _write(
+            config,
+            evidence.exec_path(config.state_dir, config.job_id),
+            _exec_record(config, guardian=guardian, execve=execve, basis=basis,
+                         errno=child_errno, worker=worker),
         )
+        if not durable:
+            return EXIT_REFUSED
+        return EXIT_EXEC_REFUSED if execve == evidence.EXECVE_REFUSED else 0
+
+    if observed == _EXEC_CLOSED and identity.is_running(pid):
+        # Positive proof, not an inference from EOF: a close-on-exec pipe only
+        # closes without killing the process when ``execve`` succeeded.  Record
+        # it before waiting so a reader sees confirmed execution while the
+        # worker still runs.
+        execve, basis = evidence.EXECVE_CONFIRMED, evidence.BASIS_CHILD_ALIVE
+        status = None
+    else:
+        # EOF with a dead child is ambiguous, and a timeout is worse.  The wait
+        # status is the only other independent witness, and a child that never
+        # reported anything must not be left running unowned.
+        if observed == _EXEC_TIMEOUT:
+            killed_by_guardian = True
+            try:
+                os.kill(pid, 9)
+            except OSError:
+                pass
+        status = _waitpid(pid)
+        if observed == _EXEC_CLOSED and status is not None and os.WIFEXITED(status):
+            # The only pre-exec exit path reports an errno on the pipe first, so
+            # a normal exit that reported nothing proves the worker image ran.
+            execve, basis = evidence.EXECVE_CONFIRMED, evidence.BASIS_CHILD_EXIT
+        elif observed == _EXEC_CLOSED:
+            execve, basis = (
+                evidence.EXECVE_AMBIGUOUS, evidence.BASIS_CHILD_SIGNALLED,
+            )
+        else:
+            execve, basis = evidence.EXECVE_AMBIGUOUS, evidence.BASIS_TIMEOUT
+
+    exec_durable = _write(
+        config,
+        evidence.exec_path(config.state_dir, config.job_id),
+        _exec_record(config, guardian=guardian, execve=execve, basis=basis,
+                     errno=child_errno if execve == evidence.EXECVE_REFUSED else None,
+                     worker=worker),
+    )
+    if status is None:
+        status = _waitpid(pid)
+    # The termination is recorded whatever the exec evidence says: it was
+    # witnessed by this process, and dropping it would be worse than keeping it
+    # unattributed.  Only the resolver decides whether it may name the job.
+    exit_record = _envelope(config, evidence.KIND_EXIT)
+    exit_record.update({
+        "guardian": guardian,
+        "worker": worker,
+        "termination": _termination(status),
+        "worker_log_bytes": _log_bytes(config.worker_log),
+        "killed_by_guardian": killed_by_guardian,
+    })
+    exit_durable = _write(
+        config, evidence.exit_path(config.state_dir, config.job_id), exit_record
+    )
 
     if not exec_durable or not exit_durable:
         return EXIT_REFUSED
-    return 0 if exec_state == "ok" else EXIT_EXEC_REFUSED
+    return 0
 
 
 if __name__ == "__main__":

@@ -49,6 +49,40 @@ KIND_EXEC = "exec"
 KIND_EXIT = "exit"
 KIND_REFUSAL = "refusal"
 
+# How an exec record describes the fork/exec boundary.  ``confirmed`` needs
+# positive evidence that the worker image was entered; a close-on-exec pipe that
+# merely reached EOF is never enough, because a child killed before ``execve``
+# closes it too.  The basis says which witness produced the value, and the
+# reader only accepts a basis that belongs to the value (any other combination
+# is a contradictory record).
+EXECVE_CONFIRMED = "confirmed"
+EXECVE_REFUSED = "refused"
+EXECVE_AMBIGUOUS = "ambiguous"
+#: The pipe closed while the child was still alive: only a successful execve
+#: closes it without the process dying.
+BASIS_CHILD_ALIVE = "child_alive_after_exec_close"
+#: The child exited normally, and the only pre-exec normal exit reports an
+#: errno on the pipe first - so no reported errno means the image was entered.
+BASIS_CHILD_EXIT = "child_normal_exit"
+#: The child reported an errno, so ``execve`` raised and the task never began.
+BASIS_ERRNO_REPORTED = "errno_reported"
+#: The child died noiselessly before it could prove anything: pre-exec death
+#: remains possible, so the observed termination cannot be attributed.
+BASIS_CHILD_SIGNALLED = "child_signalled_early"
+#: The child never settled the pipe and was killed by the guardian's deadline.
+BASIS_TIMEOUT = "exec_status_timeout"
+#: The child wrote something on the exec pipe that is not an errno.
+BASIS_UNREADABLE_EXEC_STATUS = "unreadable_exec_status"
+
+#: The only basis each exec value may legitimately carry.
+EXEC_BASES = {
+    EXECVE_CONFIRMED: frozenset({BASIS_CHILD_ALIVE, BASIS_CHILD_EXIT}),
+    EXECVE_REFUSED: frozenset({BASIS_ERRNO_REPORTED}),
+    EXECVE_AMBIGUOUS: frozenset({
+        BASIS_CHILD_SIGNALLED, BASIS_TIMEOUT, BASIS_UNREADABLE_EXEC_STATUS,
+    }),
+}
+
 # Reader verdicts.  Only ``OK`` is evidence; everything else fails closed.
 OK = "ok"
 MISSING = "missing"

@@ -9,10 +9,12 @@ every gap or contradiction is answered with ``unknown`` - never with success.
 Verdicts and what they mean:
 
 ============================  =============================================
-``succeeded``                 execve succeeded and the worker exited ``0``
-``failed``                    execve succeeded and the worker exited non-zero
-``signalled``                 execve succeeded and the worker was killed by a
-                              signal (never success, whatever the output said)
+``succeeded``                 execution was confirmed and the worker exited ``0``
+``failed``                    execution was confirmed and the worker exited
+                              non-zero
+``signalled``                 execution was confirmed and the worker was killed
+                              by a signal (never success, whatever the output
+                              said)
 ``exec_refused``              the worker command could not be executed; the
                               worker task never ran
 ``refused``                   the guardian refused the launch at preflight and
@@ -22,9 +24,18 @@ Verdicts and what they mean:
                               yet.  Output may already be closed; that is not
                               evidence of anything
 ``unknown``                   evidence is missing, unconfirmed or contradicts
-                              itself, or the guardian is gone without recording
-                              an exit outcome.  Quarantine, never replay
+                              itself, the guardian is gone without recording
+                              an exit outcome, or execution is ``ambiguous``.
+                              Quarantine, never replay
 ============================  =============================================
+
+Execution is a claim that needs a witness, not a verdict derived from a closed
+pipe.  An exec record says ``confirmed`` only when the pipe closed while the
+child was still alive, or when the child exited normally (its only pre-exec exit
+path reports an errno first).  A child that died noiselessly keeps its exec
+record ``ambiguous``: the exit record still holds the witnessed termination, but
+nothing is entitled to attribute that termination to a worker task, so the
+verdict is ``unknown``.
 
 ``unknown`` is the only verdict for a job whose setup cannot be bound to the
 persisted expectation: the expectation is the authority, and a record cannot
@@ -125,8 +136,9 @@ def _simplify(payload: dict | None) -> dict | None:
     return {
         key: payload.get(key) for key in (
             "kind", "job_id", "launch_tag", "launch_generation", "guardian",
-            "worker", "execve", "errno", "errno_name", "termination",
-            "worker_log_bytes", "stage", "reason", "recorded_at",
+            "worker", "execve", "basis", "errno", "errno_name", "termination",
+            "worker_log_bytes", "killed_by_guardian", "stage", "reason",
+            "recorded_at",
         ) if key in payload
     }
 
@@ -223,7 +235,20 @@ def resolve(state_dir: Path, job_id: str) -> Resolution:
             binding=binding, evidence=audit,
         )
     execve = exec_record.get("execve")
-    if execve == "refused":
+    basis = exec_record.get("basis")
+    allowed = evidence.EXEC_BASES.get(execve) if isinstance(execve, str) else None
+    if allowed is None:
+        return _unknown(
+            f"the exec outcome {execve!r} is not a recognized value",
+            guardian_alive=guardian_alive, binding=binding, evidence=audit,
+        )
+    if not isinstance(basis, str) or basis not in allowed:
+        return _unknown(
+            f"the exec record claims {execve!r} on a contradictory basis"
+            f" {basis!r}",
+            guardian_alive=guardian_alive, binding=binding, evidence=audit,
+        )
+    if execve == evidence.EXECVE_REFUSED:
         if evidence.read(evidence.exit_path(state_dir, job_id), kind=evidence.KIND_EXIT).ok:
             return _unknown(
                 "an exit record exists for a worker whose execve was refused",
@@ -236,10 +261,31 @@ def resolve(state_dir: Path, job_id: str) -> Resolution:
             guardian_alive=guardian_alive,
             binding=binding, evidence=audit,
         )
-    if execve != "ok":
+    if execve == evidence.EXECVE_AMBIGUOUS:
+        # Execution was never confirmed, so no exit status may be attributed to
+        # the worker.  The termination is still reported - it was witnessed -
+        # but only as preserved evidence, never as this job's outcome.
+        observed = evidence.read(
+            evidence.exit_path(state_dir, job_id), kind=evidence.KIND_EXIT
+        )
+        audit["exit"] = _simplify(observed.payload)
+        detail = (
+            f"execution is ambiguous ({basis}): the exec pipe closed without"
+            " proving the worker command was entered"
+        )
+        termination = (
+            observed.payload.get("termination")
+            if observed.ok and isinstance(observed.payload, dict) else None
+        )
+        if isinstance(termination, dict):
+            detail += (
+                f"; the observed termination ({termination.get('outcome')}"
+                f" {termination.get('signal') or termination.get('exit_code')})"
+                " is preserved but cannot be attributed to the worker task"
+            )
         return _unknown(
-            f"the exec outcome {execve!r} is not usable evidence",
-            guardian_alive=guardian_alive, binding=binding, evidence=audit,
+            detail, execve=execve, guardian_alive=guardian_alive,
+            binding=binding, evidence=audit,
         )
     worker = exec_record.get("worker")
     if not _valid_identity(worker):

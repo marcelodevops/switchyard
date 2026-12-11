@@ -16,7 +16,7 @@ import time
 
 import pytest
 
-from experiments.exit_guardian import evidence, identity, launch, resolve
+from experiments.exit_guardian import evidence, guardian, identity, launch, resolve
 from experiments.exit_guardian.tests.conftest import (
     ROOT, child_env, record, start_supervisor, stub_argv, wait_record,
     wait_state, wait_until, worker_pid,
@@ -37,7 +37,8 @@ def test_worker_and_exit_evidence_survive_supervisor_sigkill(
     ))
     supervisors.append(supervisor)
     exec_payload = wait_record(state_dir, job_id, evidence.KIND_EXEC)
-    assert exec_payload["execve"] == "ok"
+    assert exec_payload["execve"] == evidence.EXECVE_CONFIRMED
+    assert exec_payload["basis"] == evidence.BASIS_CHILD_ALIVE
     pid = exec_payload["worker"]["pid"]
     stray_pids.append(pid)
     wait_until(progress.exists)
@@ -53,12 +54,12 @@ def test_worker_and_exit_evidence_survive_supervisor_sigkill(
     # bind the live worker to the persisted expectation.
     interim = resolve.resolve(state_dir, job_id)
     assert interim.state == resolve.PENDING, interim
-    assert interim.execve == "ok"
+    assert interim.execve == evidence.EXECVE_CONFIRMED
 
     final = wait_state(state_dir, job_id, {resolve.SUCCEEDED}, timeout=30)
     assert final.state == resolve.SUCCEEDED
     assert final.exit_code == 0
-    assert final.execve == "ok"
+    assert final.execve == evidence.EXECVE_CONFIRMED
     assert final.binding == {
         "job_id": job_id, "launch_tag": "a" * 32, "launch_generation": "generation-1",
     }
@@ -81,7 +82,7 @@ def test_nonzero_exit_is_a_failure_not_a_completion(
     final = wait_state(state_dir, job_id, {resolve.FAILED}, timeout=30)
     assert final.state == resolve.FAILED
     assert final.exit_code == 7
-    assert final.execve == "ok"
+    assert final.execve == evidence.EXECVE_CONFIRMED
 
 
 def test_signal_termination_is_distinguished_from_a_normal_exit(
@@ -100,7 +101,7 @@ def test_signal_termination_is_distinguished_from_a_normal_exit(
     assert final.state == resolve.SIGNALLED
     assert final.signal == 9
     assert final.exit_code is None
-    assert final.execve == "ok"
+    assert final.execve == evidence.EXECVE_CONFIRMED
 
 
 def test_exec_refusal_is_durable_and_the_worker_task_never_runs(
@@ -114,7 +115,8 @@ def test_exec_refusal_is_durable_and_the_worker_task_never_runs(
     supervisors.append(supervisor)
 
     exec_payload = wait_record(state_dir, job_id, evidence.KIND_EXEC)
-    assert exec_payload["execve"] == "refused"
+    assert exec_payload["execve"] == evidence.EXECVE_REFUSED
+    assert exec_payload["basis"] == evidence.BASIS_ERRNO_REPORTED
     assert exec_payload["errno_name"] == "ENOENT"
 
     resolution = resolve.resolve(state_dir, job_id)
@@ -125,13 +127,14 @@ def test_exec_refusal_is_durable_and_the_worker_task_never_runs(
 
 
 def _run_guardian(state_dir, job_id, worker_argv, *, tag="a" * 32,
-                  generation="generation-1"):
+                  generation="generation-1", extra_env=None):
     environment = child_env({
         "SWITCHYARD_EXIT_STATE_DIR": str(state_dir),
         "SWITCHYARD_EXIT_JOB_ID": job_id,
         "SWITCHYARD_LAUNCH_TAG": tag,
         "SWITCHYARD_LAUNCH_GENERATION": generation,
         "SWITCHYARD_WORKER_LOG": str(evidence.worker_log_path(state_dir, job_id)),
+        **(extra_env or {}),
     })
     return subprocess.run(
         [sys.executable, "-P", str(launch.GUARDIAN), *worker_argv],
@@ -180,6 +183,129 @@ def test_a_refusal_that_disagrees_with_the_expectation_is_not_evidence(
     assert "refusal record disagrees" in resolution.detail
     assert resolution.resolved is False
     assert not (tmp_path / "marker").exists(), "no worker task may run"
+
+
+def test_successful_execve_and_normal_exit_are_confirmed(state_dir, supervisors):
+    """The happy path is unchanged: execution is confirmed by a witness, and the
+    normal exit status is recorded separately from that confirmation."""
+    job_id = "job-confirmed"
+    supervisor = start_supervisor(state_dir, job_id, stub_argv(
+        "--lines", "1", "--interval", "0",
+    ))
+    supervisors.append(supervisor)
+
+    final = wait_state(state_dir, job_id, {resolve.SUCCEEDED}, timeout=30)
+    assert final.state == resolve.SUCCEEDED
+    assert final.exit_code == 0
+    assert final.execve == evidence.EXECVE_CONFIRMED
+
+    exec_payload = record(state_dir, job_id, evidence.KIND_EXEC).payload
+    assert exec_payload["execve"] == evidence.EXECVE_CONFIRMED
+    # Whichever witness won the race, a closed pipe alone is never the reason.
+    assert exec_payload["basis"] in {
+        evidence.BASIS_CHILD_ALIVE, evidence.BASIS_CHILD_EXIT,
+    }
+    assert exec_payload["errno"] is None
+
+
+def test_a_child_killed_before_execve_is_not_execution_evidence(state_dir, tmp_path):
+    """A child that dies in the fork->execve window closes the close-on-exec
+    pipe with no data.  That EOF must never be recorded as a successful exec."""
+    job_id = "job-preexec-death"
+    marker = tmp_path / "marker"
+    worker = stub_argv("--lines", "1", "--marker", str(marker))
+    launch.prepare(
+        state_dir, job_id=job_id, launch_tag="a" * 32,
+        launch_generation="generation-1", worker_argv=worker,
+    )
+    completed = _run_guardian(
+        state_dir, job_id, worker,
+        extra_env={guardian.PREEXEC_KILL_ENV: "9"},
+    )
+    assert completed.returncode == 0, completed.stderr
+
+    exec_payload = wait_record(state_dir, job_id, evidence.KIND_EXEC)
+    assert exec_payload["execve"] == evidence.EXECVE_AMBIGUOUS
+    assert exec_payload["basis"] == evidence.BASIS_CHILD_SIGNALLED
+    assert exec_payload["errno"] is None
+    assert not marker.exists(), "the worker command must never have run"
+
+    # The termination really was witnessed; it is recorded, not discarded.
+    exit_payload = wait_record(state_dir, job_id, evidence.KIND_EXIT)
+    termination = exit_payload["termination"]
+    assert termination["outcome"] == "signalled"
+    assert termination["signal"] == 9
+    assert exit_payload["killed_by_guardian"] is False
+
+
+def test_ambiguous_execution_keeps_the_signal_but_resolves_unknown(
+    state_dir, tmp_path
+):
+    """Independently witnessed termination is preserved, but it may not be
+    attributed to a worker task whose execution was never confirmed."""
+    job_id = "job-ambiguous-signal"
+    marker = tmp_path / "marker"
+    worker = stub_argv("--lines", "1", "--marker", str(marker))
+    launch.prepare(
+        state_dir, job_id=job_id, launch_tag="a" * 32,
+        launch_generation="generation-1", worker_argv=worker,
+    )
+    completed = _run_guardian(
+        state_dir, job_id, worker,
+        extra_env={guardian.PREEXEC_KILL_ENV: "15"},
+    )
+    assert completed.returncode == 0, completed.stderr
+    assert not marker.exists(), "the worker command must never have run"
+
+    resolution = resolve.resolve(state_dir, job_id)
+    assert resolution.state == resolve.UNKNOWN, resolution
+    assert resolution.resolved is False
+    assert resolution.execve == evidence.EXECVE_AMBIGUOUS
+    assert "ambiguous" in resolution.detail
+    assert "signalled 15" in resolution.detail
+    # Unknown is not a hidden verdict: no exit status or signal is promoted.
+    assert resolution.exit_code is None
+    assert resolution.signal is None
+    assert resolution.evidence["exit"]["termination"]["signal"] == 15
+
+
+def _overwrite(path, payload: dict) -> None:
+    """Rewrite archived evidence with a valid confirmation (test forgery)."""
+    body = (json.dumps(payload, sort_keys=True) + "\n").encode("utf-8")
+    path.write_bytes(body)
+    evidence.commit_path(path).write_text(
+        hashlib.sha256(body).hexdigest() + "\n", encoding="ascii",
+    )
+
+
+@pytest.mark.parametrize("execve,basis,detail", [
+    ("ok", "child_alive_after_exec_close", "not a recognized value"),
+    (evidence.EXECVE_CONFIRMED, evidence.BASIS_ERRNO_REPORTED, "contradictory basis"),
+    (evidence.EXECVE_AMBIGUOUS, None, "contradictory basis"),
+])
+def test_contradictory_exec_evidence_is_rejected(
+    state_dir, supervisors, execve, basis, detail
+):
+    """A durable exec record is not trusted just because it is durable: an
+    unknown value, or a claim on the wrong kind of witness, is rejected."""
+    job_id = f"job-forged-{execve}-{basis}"
+    supervisor = start_supervisor(state_dir, job_id, stub_argv(
+        "--lines", "1", "--interval", "0",
+    ))
+    supervisors.append(supervisor)
+    wait_record(state_dir, job_id, evidence.KIND_EXIT)
+    wait_until(lambda: not identity.is_running(supervisor.guardian_pid))
+
+    path = evidence.exec_path(state_dir, job_id)
+    payload = json.loads(path.read_text())
+    payload["execve"] = execve
+    payload["basis"] = basis
+    _overwrite(path, payload)
+
+    resolution = resolve.resolve(state_dir, job_id)
+    assert resolution.state == resolve.UNKNOWN, resolution
+    assert detail in resolution.detail
+    assert resolution.resolved is False
 
 
 def test_output_closure_alone_is_not_completion(state_dir, tmp_path, supervisors):
@@ -238,11 +364,7 @@ def test_contradictory_worker_identity_fails_closed(state_dir, supervisors):
     payload["worker"] = {
         **payload["worker"], "pid": payload["worker"]["pid"] + 1,
     }
-    body = (json.dumps(payload, sort_keys=True) + "\n").encode("utf-8")
-    exit_path.write_bytes(body)
-    evidence.commit_path(exit_path).write_text(
-        hashlib.sha256(body).hexdigest() + "\n", encoding="ascii",
-    )
+    _overwrite(exit_path, payload)
 
     resolution = resolve.resolve(state_dir, job_id)
     assert resolution.state == resolve.UNKNOWN, resolution
@@ -297,7 +419,7 @@ def test_resolution_never_replays_and_does_not_rewrite_evidence(
     assert again.state == final.state == resolve.SUCCEEDED
     assert again.exit_code == final.exit_code == 0
     assert again.signal == final.signal is None
-    assert again.execve == final.execve == "ok"
+    assert again.execve == final.execve == evidence.EXECVE_CONFIRMED
     assert again.binding == final.binding
     assert again.evidence == final.evidence
     assert snapshot() == before, "resolving must not create or rewrite evidence"
