@@ -20,7 +20,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
-from conftest import ROOT, stub_argv
+from experiments.supervisor.tests.conftest import ROOT, stub_argv
 from experiments.supervisor import identity
 from experiments.supervisor.client import SupervisorClient, SupervisorUnavailable
 from experiments.supervisor.journal import Heartbeat, Journal
