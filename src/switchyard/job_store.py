@@ -6,6 +6,12 @@ import fcntl
 import os
 from pathlib import Path
 import sqlite3
+import threading
+
+from .idempotency import (
+    IdempotencyConflictError, IdempotentCreateResult,
+    request_fingerprint, validate_idempotency_key,
+)
 
 UNRESOLVED_STATES = ("unknown", "interrupted", "orphaned")
 RECONCILIATION_DECISIONS = ("confirmed_stopped", "abandoned", "completed_externally")
@@ -19,6 +25,8 @@ MIGRATIONS = (
     ("receipt", "TEXT"),
     ("receipt_state", "TEXT"),
     ("exit_code", "INTEGER"),
+    ("idempotency_key", "TEXT"),
+    ("request_fingerprint", "TEXT"),
 )
 
 
@@ -58,7 +66,8 @@ class JobStore:
                 fcntl.flock(db_fd, fcntl.LOCK_UN)
             finally:
                 os.close(db_fd)
-            self.db = sqlite3.connect(path)
+            self._tx_lock = threading.RLock()
+            self.db = sqlite3.connect(path, check_same_thread=False)
             self.db.row_factory = sqlite3.Row
             self.db.execute("PRAGMA synchronous=FULL")
             self.db.executescript("""
@@ -71,7 +80,8 @@ class JobStore:
                     forgotten INTEGER NOT NULL DEFAULT 0,
                     launch_tag TEXT, launch_generation TEXT, generation TEXT,
                     worker_pid INTEGER, worker_start TEXT, worker_tag TEXT,
-                    receipt TEXT, receipt_state TEXT, exit_code INTEGER
+                    receipt TEXT, receipt_state TEXT, exit_code INTEGER,
+                    idempotency_key TEXT, request_fingerprint TEXT
                 );
                 CREATE TABLE IF NOT EXISTS transitions (
                     seq INTEGER PRIMARY KEY, job_id TEXT NOT NULL,
@@ -85,6 +95,12 @@ class JobStore:
                     evidence TEXT NOT NULL,
                     reason TEXT NOT NULL,
                     reconciled_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS idempotency_keys (
+                    idempotency_key TEXT PRIMARY KEY,
+                    request_fingerprint TEXT NOT NULL,
+                    job_id TEXT NOT NULL UNIQUE,
+                    created_at TEXT NOT NULL
                 );
             """)
             self._migrate()
@@ -123,9 +139,22 @@ class JobStore:
         launch_tag: str | None = None,
         launch_generation: str | None = None,
         generation: str | None = None,
+        idempotency_key: str | None = None,
     ):
+        if idempotency_key is not None:
+            return self.create_idempotent(
+                job_id,
+                worker,
+                workspace,
+                root,
+                prompt,
+                idempotency_key=idempotency_key,
+                launch_tag=launch_tag,
+                launch_generation=launch_generation,
+                generation=generation,
+            )
         timestamp = now()
-        with self.db:
+        with self._tx_lock, self.db:
             self.db.execute(
                 """INSERT INTO jobs
                    (job_id,worker,workspace,root,prompt,state,
@@ -144,6 +173,99 @@ class JobStore:
                 "INSERT INTO transitions(job_id,state,timestamp,reason) VALUES (?,?,?,?)",
                 (job_id, "queued", timestamp, reason),
             )
+
+    def create_idempotent(
+        self,
+        job_id: str,
+        worker: str,
+        workspace: str,
+        root: Path | str,
+        prompt: str,
+        *,
+        idempotency_key: str,
+        launch_tag: str | None = None,
+        launch_generation: str | None = None,
+        generation: str | None = None,
+    ) -> IdempotentCreateResult:
+        """Atomically create a job or return/reject an existing idempotent record."""
+        key = validate_idempotency_key(idempotency_key)
+        fingerprint = request_fingerprint(
+            worker=worker, workspace=workspace, root=root, prompt=prompt
+        )
+        timestamp = now()
+        with self._tx_lock, self.db:
+            existing = self.db.execute(
+                """SELECT idempotency_key, request_fingerprint, job_id
+                   FROM idempotency_keys WHERE idempotency_key=?""",
+                (key,),
+            ).fetchone()
+            if existing is not None:
+                if existing["request_fingerprint"] != fingerprint:
+                    raise IdempotencyConflictError(
+                        f"idempotency_key {key!r} already used with a different request"
+                    )
+                job_row = self.db.execute(
+                    "SELECT * FROM jobs WHERE job_id=?",
+                    (existing["job_id"],),
+                ).fetchone()
+                if job_row is None:
+                    raise sqlite3.IntegrityError(
+                        f"idempotency record for {key!r} references missing job {existing['job_id']!r}"
+                    )
+                return IdempotentCreateResult(
+                    job=dict(job_row),
+                    created=False,
+                    replayed=True,
+                    idempotency_key=key,
+                    request_fingerprint=fingerprint,
+                )
+
+            self.db.execute(
+                """INSERT INTO jobs
+                   (job_id,worker,workspace,root,prompt,state,
+                    launch_tag,launch_generation,generation,
+                    idempotency_key,request_fingerprint,created_at,updated_at)
+                   VALUES (?,?,?,?,?,'queued',?,?,?,?,?,?,?)""",
+                (
+                    job_id, worker, workspace, str(root), prompt,
+                    launch_tag, launch_generation, generation,
+                    key, fingerprint, timestamp, timestamp,
+                ),
+            )
+            reason = (
+                f"accepted before execution; launch_tag={launch_tag!r} generation={launch_generation!r}"
+                if launch_tag is not None else "accepted before execution"
+            )
+            self.db.execute(
+                "INSERT INTO transitions(job_id,state,timestamp,reason) VALUES (?,?,?,?)",
+                (job_id, "queued", timestamp, reason),
+            )
+            self.db.execute(
+                """INSERT INTO idempotency_keys
+                   (idempotency_key, request_fingerprint, job_id, created_at)
+                   VALUES (?,?,?,?)""",
+                (key, fingerprint, job_id, timestamp),
+            )
+            job_row = self.db.execute(
+                "SELECT * FROM jobs WHERE job_id=?",
+                (job_id,),
+            ).fetchone()
+            return IdempotentCreateResult(
+                job=dict(job_row),
+                created=True,
+                replayed=False,
+                idempotency_key=key,
+                request_fingerprint=fingerprint,
+            )
+
+    def idempotency_record(self, idempotency_key: str) -> dict | None:
+        key = validate_idempotency_key(idempotency_key)
+        row = self.db.execute(
+            """SELECT idempotency_key, request_fingerprint, job_id, created_at
+               FROM idempotency_keys WHERE idempotency_key=?""",
+            (key,),
+        ).fetchone()
+        return dict(row) if row is not None else None
 
     def _transition(
         self,
@@ -200,7 +322,7 @@ class JobStore:
         receipt_state: str | None = None,
         exit_code: int | None = None,
     ):
-        with self.db:
+        with self._tx_lock, self.db:
             self._transition(
                 job_id,
                 state,
@@ -226,7 +348,7 @@ class JobStore:
 
     def forget(self, job_id):
         # Preserve the historical record; remove it from normal polling/listing.
-        with self.db:
+        with self._tx_lock, self.db:
             self.db.execute("UPDATE jobs SET forgotten=1 WHERE job_id=?", (job_id,))
 
     def reconcile(
@@ -242,7 +364,7 @@ class JobStore:
         if type(confirm_worker_stopped) is not bool or not confirm_worker_stopped:
             raise ValueError("explicit operator attestation (confirm_worker_stopped=True) is required")
         timestamp = now()
-        with self.db:
+        with self._tx_lock, self.db:
             row = self.db.execute("SELECT state FROM jobs WHERE job_id=?", (job_id,)).fetchone()
             if row is None:
                 raise ValueError("unknown job or invalid request")
