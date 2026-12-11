@@ -16,6 +16,7 @@ import os
 from pathlib import Path
 import platform
 import secrets
+import shutil
 import signal
 import socket
 import sqlite3
@@ -41,11 +42,119 @@ from .output_store import (
 )
 from .protocol import (
     ProtocolError, decode_request, encode_error, encode_ok,
-    require_bool, require_int, require_optional_int, require_str,
+    require_bool, require_float, require_int, require_optional_int, require_str,
 )
 
 CLI_WORKERS = (AgyWorker, CopilotWorker, QoderWorker, CodexWorker, OpenCodeWorker)
 SOCKET_PATH_LIMIT = 100  # macOS sun_path is 104 bytes including NUL
+MAX_PROMPT_BYTES = 32 * 1024
+RECEIPT_WAIT = 5.0
+TERM_GRACE_SECONDS = 2.0
+KILL_GRACE_SECONDS = 2.0
+TERMINATION_WAIT = 2.0
+
+
+def _worker_command(worker, root: Path, prompt: str) -> tuple[list[str], bytes | None]:
+    resolved_bin = shutil.which(worker.bin_path) or worker.bin_path
+    if isinstance(worker, AgyWorker):
+        cmd = [resolved_bin, "-p", prompt, "--output-format", "json"]
+        if worker.effort:
+            cmd.extend(["--effort", worker.effort])
+        if worker.model:
+            cmd.extend(["--model", worker.model])
+        return cmd, None
+    if isinstance(worker, CopilotWorker):
+        cmd = [resolved_bin, "-p", prompt, "--silent", "--allow-all-tools"]
+        if worker.model:
+            cmd.extend(["--model", worker.model])
+        return cmd, None
+    if isinstance(worker, QoderWorker):
+        cmd = [
+            resolved_bin, "-p", prompt,
+            "--output-format", "json", "--no-session-persistence",
+        ]
+        if worker.model:
+            cmd.extend(["--model", worker.model])
+        return cmd, None
+    if isinstance(worker, CodexWorker):
+        cmd = [
+            resolved_bin, "exec", "--json", "--ephemeral", "--sandbox", "workspace-write",
+            "-c", "mcp_servers.switchyard-dispatch.enabled=false", "--cd", str(root),
+        ]
+        if worker.model:
+            cmd.extend(["--model", worker.model])
+        cmd.append("-")
+        return cmd, prompt.encode("utf-8")
+    if isinstance(worker, OpenCodeWorker):
+        cmd = [resolved_bin, "run", "--format", "json"]
+        if worker.model:
+            cmd.extend(["--model", worker.model])
+        cmd.extend(["--", prompt])
+        return cmd, None
+    raise ProtocolError("unknown_worker", "worker is not a supported CLI worker")
+
+
+def _group_exists(pgid: int) -> bool:
+    if pgid <= 0:
+        return False
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def _terminate_group(
+    pgid: int,
+    *,
+    term_grace: float = TERM_GRACE_SECONDS,
+    kill_grace: float = KILL_GRACE_SECONDS,
+    verify=None,
+    reap=None,
+) -> bool:
+    if not _group_exists(pgid):
+        return True
+    if verify is not None and not verify():
+        return False
+    for sig, grace in ((signal.SIGTERM, term_grace), (signal.SIGKILL, kill_grace)):
+        try:
+            os.killpg(pgid, sig)
+        except ProcessLookupError:
+            return True
+        except PermissionError:
+            return False
+        deadline = time.monotonic() + grace
+        while time.monotonic() < deadline:
+            if reap is not None:
+                reap()
+            if not _group_exists(pgid):
+                return True
+            time.sleep(0.02)
+    if reap is not None:
+        reap()
+    return not _group_exists(pgid)
+
+
+async def _verify_live_identity(ident: identity.ProcessIdentity) -> bool:
+    """Verify live process identity, retrying briefly across execve() /proc races."""
+    for attempt in range(5):
+        if await asyncio.to_thread(ident.verify):
+            return True
+        if not ident.is_running():
+            return False
+        if attempt < 4:
+            await asyncio.sleep(0.02)
+    return False
+
+
+async def _reap(popen: subprocess.Popen) -> None:
+    deadline = time.monotonic() + TERMINATION_WAIT
+    while time.monotonic() < deadline:
+        if popen.poll() is not None:
+            return
+        await asyncio.sleep(0.02)
 
 
 def _supervisor_start_token(pid: int) -> str | None:
@@ -278,6 +387,11 @@ class Supervisor:
             self.heartbeat = Heartbeat(config.state_dir)
             self.token = secrets.token_hex(32)
             self.reservations: dict[Path, set[str]] = {}
+            self._monitor_tasks: dict[str, asyncio.Task] = {}
+            self._reader_tasks: dict[str, asyncio.Task] = {}
+            self._stdin_tasks: dict[str, asyncio.Task] = {}
+            self._output_failures: set[str] = set()
+            self.unpersisted_jobs: set[str] = set()
             self.journal_healthy = True
             self.output_healthy = True
             self.started_monotonic = time.monotonic()
@@ -388,17 +502,14 @@ class Supervisor:
                     "receipt_state": verdict.state,
                     "receipt": evidence_json,
                 }
-            try:
-                self.store.transition(
-                    job_id,
-                    "unknown",
-                    row["output"],
-                    bool(row["truncated"]),
-                    reason,
-                    **extra,
-                )
-            except (OSError, sqlite3.Error):
-                self.journal_healthy = False
+            self._persist_transition(
+                job_id,
+                "unknown",
+                row["output"],
+                bool(row["truncated"]),
+                reason,
+                **extra,
+            )
 
     def prepare_launch(
         self,
@@ -519,6 +630,21 @@ class Supervisor:
                 await self._heartbeat_task
             except (asyncio.CancelledError, Exception):
                 pass
+        for task in (
+            *self._monitor_tasks.values(),
+            *self._reader_tasks.values(),
+            *self._stdin_tasks.values(),
+        ):
+            task.cancel()
+        for task in (
+            *self._monitor_tasks.values(),
+            *self._reader_tasks.values(),
+            *self._stdin_tasks.values(),
+        ):
+            try:
+                await task
+            except (asyncio.CancelledError, Exception):
+                pass
         if bound:
             self.config.socket_path.unlink(missing_ok=True)
             self._write_heartbeat("stopped")
@@ -571,6 +697,10 @@ class Supervisor:
             return self._list()
         if op == "result":
             return self._result(args)
+        if op == "submit":
+            return await self._submit(args)
+        if op == "wait":
+            return await self._wait(args)
         if op == "stop":
             asyncio.get_running_loop().call_later(0.05, self.stop_event.set)
             return {"generation": self.generation, "stopping": True}
@@ -593,20 +723,45 @@ class Supervisor:
             "platform": sys.platform,
         }
 
+    def _persist_transition(
+        self,
+        job_id: str,
+        state: str,
+        output: str = "",
+        truncated: bool = False,
+        reason: str = "",
+        **extra,
+    ) -> bool:
+        try:
+            self.store.transition(job_id, state, output, truncated, reason, **extra)
+        except (OSError, sqlite3.Error):
+            self.journal_healthy = False
+            self.unpersisted_jobs.add(job_id)
+            return False
+        self.unpersisted_jobs.discard(job_id)
+        return True
+
+    def _effective_job_state(self, row) -> tuple[str, bool, str]:
+        last_durable_state = row["state"]
+        state_persisted = row["job_id"] not in self.unpersisted_jobs
+        effective_state = "unknown" if not state_persisted else last_durable_state
+        return effective_state, state_persisted, last_durable_state
+
     def _list(self) -> dict:
-        jobs = [
-            {
+        jobs = []
+        for row in self.store.visible():
+            effective_state, state_persisted, last_durable_state = self._effective_job_state(row)
+            jobs.append({
                 "job_id": row["job_id"],
                 "worker": row["worker"],
                 "workspace": row["workspace"],
-                "state": row["state"],
+                "state": effective_state,
+                "state_persisted": state_persisted,
+                "last_durable_state": last_durable_state,
                 "quarantined": row["job_id"] in self._holders(Path(row["root"])),
-                "state_persisted": True,
                 "created_at": row["created_at"],
                 "updated_at": row["updated_at"],
-            }
-            for row in self.store.visible()
-        ]
+            })
         return {
             "jobs": jobs,
             "journal_healthy": self.journal_healthy,
@@ -619,20 +774,467 @@ class Supervisor:
             return self.output_store.append(job_id, data)
         except OutputStorageError:
             self.output_healthy = False
+            self._output_failures.add(job_id)
             row = self.store.db.execute(
                 "SELECT root, state FROM jobs WHERE job_id=?", (job_id,)
             ).fetchone()
             if row is not None:
                 self._reserve(Path(row["root"]), job_id)
                 if row["state"] not in UNRESOLVED_STATES:
-                    try:
-                        self.store.transition(
-                            job_id, "unknown", "", False,
-                            "output storage failed; worker outcome unconfirmed",
-                        )
-                    except (OSError, sqlite3.Error):
-                        self.journal_healthy = False
+                    self._persist_transition(
+                        job_id, "unknown", "", False,
+                        "output storage failed; worker outcome unconfirmed",
+                    )
             raise
+
+    async def _await_receipt(
+        self, path: Path, *, job_id: str, tag: str, generation: str
+    ) -> receipt.Verdict:
+        deadline = time.monotonic() + RECEIPT_WAIT
+        while True:
+            verdict = receipt.validate(
+                path, job_id=job_id, tag=tag, generation=generation, live=True
+            )
+            transient = verdict.state in (receipt.MISSING, receipt.UNCONFIRMED)
+            if not transient or time.monotonic() >= deadline:
+                return verdict
+            await asyncio.sleep(0.005)
+
+    async def _stream_pipe(self, job_id: str, pipe) -> bool:
+        """Drain worker stdout/stderr into OutputStore off the event loop.
+
+        Limitation (P1.6c blocking requirement): the supervisor owns the pipe
+        read end, so if the supervisor crashes (e.g. SIGKILL), post-crash
+        worker writes hit EPIPE/SIGPIPE and are uncaptured.
+        """
+        fd = pipe.fileno()
+        eof_confirmed = False
+        try:
+            while True:
+                try:
+                    chunk = await asyncio.to_thread(os.read, fd, 65536)
+                except OSError:
+                    break
+                if not chunk:
+                    eof_confirmed = True
+                    break
+                if job_id not in self._output_failures:
+                    try:
+                        await asyncio.to_thread(self.output_store.append, job_id, chunk)
+                    except OutputStorageError:
+                        self.output_healthy = False
+                        self._output_failures.add(job_id)
+                        row = self.store.db.execute(
+                            "SELECT root, state FROM jobs WHERE job_id=?", (job_id,)
+                        ).fetchone()
+                        if row is not None:
+                            self._reserve(Path(row["root"]), job_id)
+                            if row["state"] not in UNRESOLVED_STATES:
+                                self._persist_transition(
+                                    job_id, "unknown", "", False,
+                                    "output storage failed; worker outcome unconfirmed",
+                                )
+        finally:
+            try:
+                pipe.close()
+            except OSError:
+                pass
+            self._reader_tasks.pop(job_id, None)
+        return eof_confirmed
+
+    async def _deliver_stdin(self, job_id: str, pipe, data: bytes) -> None:
+        def _write() -> None:
+            try:
+                pipe.write(data)
+                pipe.flush()
+            except OSError:
+                pass
+            finally:
+                try:
+                    pipe.close()
+                except OSError:
+                    pass
+
+        try:
+            await asyncio.to_thread(_write)
+        finally:
+            self._stdin_tasks.pop(job_id, None)
+
+    async def _abandon_launch(
+        self,
+        job_id: str,
+        root: Path,
+        popen: subprocess.Popen,
+        tag: str,
+        *,
+        verdict: receipt.Verdict,
+        reader_task: asyncio.Task,
+    ) -> None:
+        ident = identity.capture(popen.pid, tag)
+        if ident is not None and await asyncio.to_thread(ident.verify):
+            gone = await asyncio.to_thread(
+                _terminate_group, popen.pid, verify=ident.verify, reap=popen.poll
+            )
+            if gone:
+                await _reap(popen)
+                status = "the launched group was terminated after a verified identity check"
+            else:
+                status = "termination of the launched group could not be established"
+        elif popen.poll() is not None:
+            await _reap(popen)
+            status = f"the launched process had already exited with code {popen.returncode}"
+            gone = not _group_exists(popen.pid)
+        else:
+            status = "the launched process could not be verified, so no signal was sent"
+            gone = False
+
+        if gone:
+            eof_confirmed = False
+            try:
+                eof_confirmed = await asyncio.wait_for(asyncio.shield(reader_task), timeout=1.0)
+            except (asyncio.TimeoutError, asyncio.CancelledError):
+                eof_confirmed = False
+            if eof_confirmed:
+                try:
+                    await asyncio.to_thread(self.output_store.finalize, job_id)
+                except OutputStorageError:
+                    self.output_healthy = False
+                    self._output_failures.add(job_id)
+
+        reason = (
+            f"launch receipt rejected ({verdict.state}): {verdict.detail};"
+            f" {status}; launch not adopted, not replayed, workspace quarantined"
+        )
+        current = self.store.db.execute("SELECT state FROM jobs WHERE job_id=?", (job_id,)).fetchone()
+        if current is None or current["state"] not in UNRESOLVED_STATES:
+            self._persist_transition(
+                job_id,
+                "unknown",
+                "",
+                False,
+                reason,
+                exit_code=popen.poll(),
+                receipt_state=verdict.state,
+                receipt=verdict.receipt.to_json() if verdict.receipt else None,
+            )
+        raise ProtocolError("launch_unverified", reason)
+
+    async def _submit(self, args: dict) -> dict:
+        worker = require_str(args, "worker")
+        workspace = require_str(args, "workspace")
+        prompt = require_str(args, "prompt", max_bytes=MAX_PROMPT_BYTES)
+        selected = self.registry.get(worker)
+        if not isinstance(selected, CLI_WORKERS) or not selected.is_available():
+            raise ProtocolError("unknown_worker", "worker is not an available configured CLI worker")
+        root = self.config.workspaces.get(workspace)
+        if root is None:
+            raise ProtocolError("unknown_workspace", "workspace is not configured")
+        if not self.journal_healthy:
+            raise ProtocolError(
+                "journal_unavailable",
+                "journal write failed earlier; refusing new dispatch until restart",
+            )
+        if not root.is_dir() or not (root / ".git").exists():
+            raise ProtocolError("invalid_workspace", "configured workspace is no longer valid")
+        holders = self._holders(root)
+        if holders:
+            raise ProtocolError(
+                "workspace_busy",
+                "workspace reserved by unresolved or active job(s): "
+                + ", ".join(sorted(holders)),
+            )
+        if len(self.store.visible()) >= self.config.max_jobs:
+            raise ProtocolError("capacity", "job capacity reached; forget terminal results")
+
+        cmd, stdin_bytes = _worker_command(selected, root, prompt)
+        job_id = uuid.uuid4().hex
+        try:
+            prep = self.prepare_launch(job_id, worker, workspace, root, prompt)
+        except (OSError, sqlite3.Error) as exc:
+            self.journal_healthy = False
+            raise ProtocolError("journal_unavailable", f"journal write failed: {exc}") from exc
+
+        receipt_path = Path(prep["receipt_path"])
+        receipt_path.unlink(missing_ok=True)
+        env = {**os.environ, **prep["env"]}
+        try:
+            popen = subprocess.Popen(
+                [*receipt.launcher_argv(), *cmd],
+                cwd=str(root),
+                stdin=subprocess.PIPE if stdin_bytes is not None else subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+                close_fds=True,
+                env=env,
+            )
+        except (OSError, ValueError) as exc:
+            try:
+                self.output_store.finalize(job_id)
+            except OutputStorageError:
+                self.output_healthy = False
+                self._output_failures.add(job_id)
+            try:
+                self.store.transition(
+                    job_id, "failed", "", False, f"worker failed to start: {exc}"
+                )
+            except (OSError, sqlite3.Error):
+                self.journal_healthy = False
+            else:
+                self._release(root, job_id)
+            raise ProtocolError("spawn_failed", f"worker could not be started: {exc}") from exc
+
+        if stdin_bytes is not None and popen.stdin is not None:
+            self._stdin_tasks[job_id] = asyncio.create_task(
+                self._deliver_stdin(job_id, popen.stdin, stdin_bytes)
+            )
+
+        reader_task = asyncio.create_task(self._stream_pipe(job_id, popen.stdout))
+        self._reader_tasks[job_id] = reader_task
+
+        verdict = await self._await_receipt(
+            receipt_path,
+            job_id=job_id,
+            tag=prep["launch_tag"],
+            generation=prep["launch_generation"],
+        )
+        if not verdict.ok:
+            await self._abandon_launch(
+                job_id,
+                root,
+                popen,
+                prep["launch_tag"],
+                verdict=verdict,
+                reader_task=reader_task,
+            )
+
+        ident = identity.capture(popen.pid, prep["launch_tag"])
+        live_verified = ident is not None and await _verify_live_identity(ident)
+        if not live_verified and popen.poll() is not None:
+            # Fast-exiting worker completed after writing a confirmed receipt;
+            # use the confirmed receipt's identity so _monitor can finalize exit.
+            if ident is None and verdict.receipt is not None and verdict.receipt.pid == popen.pid:
+                ident = identity.ProcessIdentity(
+                    verdict.receipt.pid, verdict.receipt.start_token, verdict.receipt.tag
+                )
+            live_verified = ident is not None
+        corroborated = (
+            live_verified
+            and ident is not None
+            and receipt.matches(
+                verdict, pid=ident.pid, start_token=ident.start_token, tag=ident.tag
+            )
+        )
+        if not corroborated:
+            detail = (
+                "missing or unverified launch tag/start token"
+                if not live_verified
+                else "the running process is not the process the receipt recorded"
+            )
+            current = self.store.db.execute("SELECT state FROM jobs WHERE job_id=?", (job_id,)).fetchone()
+            if current is None or current["state"] not in UNRESOLVED_STATES:
+                self._persist_transition(
+                    job_id,
+                    "unknown",
+                    "",
+                    False,
+                    f"worker identity incomplete ({detail}); termination unverified,"
+                    " launch not adopted and not replayed",
+                    receipt_state=(receipt.OK if ident is None else receipt.MISMATCHED),
+                    receipt=verdict.receipt.to_json() if verdict.receipt else None,
+                )
+            raise ProtocolError(
+                "identity_unverified",
+                f"worker {job_id} could not be identified; termination unverified"
+                " and its launch state is unknown (workspace quarantined)",
+            )
+
+        current = self.store.db.execute("SELECT state FROM jobs WHERE job_id=?", (job_id,)).fetchone()
+        if (not self.journal_healthy) or (job_id in self.unpersisted_jobs):
+            self.unpersisted_jobs.add(job_id)
+            gone = await asyncio.to_thread(
+                _terminate_group, popen.pid, verify=ident.verify, reap=popen.poll
+            )
+            if gone:
+                await _reap(popen)
+                status = "was terminated"
+            else:
+                status = "termination could not be established"
+            raise ProtocolError(
+                "journal_unavailable",
+                f"journal became unhealthy during launch; worker {job_id}"
+                f" {status} and its launch state is unknown (workspace quarantined)",
+            )
+        if job_id in self._output_failures or (current is not None and current["state"] in UNRESOLVED_STATES):
+            raise ProtocolError(
+                "storage_unavailable",
+                f"worker {job_id} experienced output or state degradation during launch;"
+                " remaining in unresolved quarantined state",
+            )
+
+        if not self._persist_transition(
+            job_id,
+            "running",
+            "",
+            False,
+            "launched in a new session; launch receipt and identity corroborated",
+            worker_pid=ident.pid,
+            worker_start=ident.start_token,
+            worker_tag=ident.tag,
+            receipt_state=receipt.OK,
+            receipt=verdict.receipt.to_json() if verdict.receipt else None,
+        ):
+            gone = await asyncio.to_thread(
+                _terminate_group, popen.pid, verify=ident.verify, reap=popen.poll
+            )
+            if gone:
+                await _reap(popen)
+                status = "was terminated"
+            else:
+                status = "termination could not be established"
+            raise ProtocolError(
+                "journal_unavailable",
+                f"journal write failed after launch; worker {job_id}"
+                f" {status} and its launch state is unknown (workspace quarantined)",
+            )
+
+        monitor_task = asyncio.create_task(
+            self._monitor(job_id, root, popen, ident, reader_task)
+        )
+        self._monitor_tasks[job_id] = monitor_task
+        return {"job_id": job_id, "state": "running"}
+
+    async def _monitor(
+        self,
+        job_id: str,
+        root: Path,
+        popen: subprocess.Popen,
+        ident: identity.ProcessIdentity,
+        reader_task: asyncio.Task,
+    ) -> None:
+        try:
+            while True:
+                exit_code = popen.poll()
+                if exit_code is not None:
+                    break
+                await asyncio.sleep(0.02)
+
+            if _group_exists(popen.pid):
+                # Descendants remain active in the process group: do NOT finalize
+                # output and do NOT release workspace quarantine.
+                self._persist_transition(
+                    job_id,
+                    "orphaned",
+                    "",
+                    False,
+                    f"worker exited with code {exit_code} while descendants remain"
+                    " active in its process group; workspace quarantined, not replayed",
+                    exit_code=exit_code,
+                )
+                return
+
+            eof_confirmed = False
+            try:
+                eof_confirmed = await asyncio.wait_for(asyncio.shield(reader_task), timeout=2.0)
+            except asyncio.TimeoutError:
+                eof_confirmed = False
+
+            if not eof_confirmed or _group_exists(popen.pid):
+                current = self.store.db.execute("SELECT state FROM jobs WHERE job_id=?", (job_id,)).fetchone()
+                if current is None or current["state"] not in UNRESOLVED_STATES:
+                    self._persist_transition(
+                        job_id,
+                        "unknown",
+                        "",
+                        False,
+                        "worker exited while stdout/stderr pipe remained open (EOF unconfirmed);"
+                        " output not finalized and workspace quarantined",
+                        exit_code=exit_code,
+                    )
+                return
+
+            try:
+                await asyncio.to_thread(self.output_store.finalize, job_id)
+            except OutputStorageError:
+                self.output_healthy = False
+                self._output_failures.add(job_id)
+
+            if job_id in self._output_failures:
+                current = self.store.db.execute("SELECT state FROM jobs WHERE job_id=?", (job_id,)).fetchone()
+                if current is None or current["state"] not in UNRESOLVED_STATES:
+                    self._persist_transition(
+                        job_id,
+                        "unknown",
+                        "",
+                        False,
+                        "output storage failed; worker outcome unconfirmed",
+                        exit_code=exit_code,
+                    )
+                return
+
+            current = self.store.db.execute("SELECT state FROM jobs WHERE job_id=?", (job_id,)).fetchone()
+            if current is not None and current["state"] in UNRESOLVED_STATES:
+                return
+
+            state = "succeeded" if exit_code == 0 else "failed"
+            reason = (
+                f"worker exited with code {exit_code};"
+                " output is an unverified worker report"
+            )
+            truncated = False
+            try:
+                meta = await asyncio.to_thread(self.output_store.metadata, job_id)
+                truncated = bool(meta["truncated"])
+            except OutputStorageError:
+                self.output_healthy = False
+                self._output_failures.add(job_id)
+                self._persist_transition(
+                    job_id,
+                    "unknown",
+                    "",
+                    False,
+                    "output metadata check failed; worker outcome unconfirmed",
+                    exit_code=exit_code,
+                )
+                return
+            if not self._persist_transition(
+                job_id,
+                state,
+                "",
+                truncated,
+                reason,
+                exit_code=exit_code,
+            ):
+                return
+            self._release(root, job_id)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            self._persist_transition(
+                job_id,
+                "unknown",
+                "",
+                False,
+                "supervisor failed while monitoring worker",
+            )
+        finally:
+            self._monitor_tasks.pop(job_id, None)
+
+    async def _wait(self, args: dict) -> dict:
+        job_id = require_str(args, "job_id")
+        timeout_seconds = require_float(
+            args, "timeout_seconds", default=30.0, min_value=0.05, max_value=300.0
+        )
+        row = self.store.db.execute("SELECT * FROM jobs WHERE job_id=?", (job_id,)).fetchone()
+        if row is None or row["forgotten"]:
+            raise ProtocolError("unknown_job", "unknown job or invalid request")
+        task = self._monitor_tasks.get(job_id)
+        if task is not None and not task.done():
+            try:
+                await asyncio.wait_for(asyncio.shield(task), timeout=timeout_seconds)
+            except asyncio.TimeoutError:
+                pass
+        return self._result({"job_id": job_id})
 
     def _result(self, args: dict) -> dict:
         job_id = require_str(args, "job_id")
@@ -644,17 +1246,21 @@ class Supervisor:
         row = self.store.db.execute("SELECT * FROM jobs WHERE job_id=?", (job_id,)).fetchone()
         if row is None or row["forgotten"]:
             raise ProtocolError("unknown_job", "unknown job or invalid request")
-        if forget and row["state"] not in ("succeeded", "failed", "reconciled"):
+        if forget and (
+            row["job_id"] in self.unpersisted_jobs
+            or row["state"] not in ("succeeded", "failed", "reconciled")
+        ):
             raise ProtocolError("unresolved_job", "cannot forget an active or unresolved job")
         try:
             has_file = self.output_store.exists(job_id)
+            has_meta = self.output_store._meta_path(job_id).exists()
         except OutputValidationError as exc:
             raise ProtocolError("bad_request", str(exc)) from exc
         except OutputStorageError as exc:
             self.output_healthy = False
             raise ProtocolError("storage_unavailable", str(exc)) from exc
 
-        if has_file or offset > 0 or limit is not None:
+        if has_file or has_meta or offset > 0 or limit is not None:
             try:
                 chunk = self.output_store.read(job_id, offset=offset, limit=limit)
             except OutputValidationError as exc:
@@ -717,12 +1323,14 @@ class Supervisor:
             pre_exec_refusal = "unknown"
 
         historical_state = row["receipt_state"]
+        effective_state, state_persisted, last_durable_state = self._effective_job_state(row)
 
         return {
             "job_id": row["job_id"],
             "worker": row["worker"],
             "workspace": row["workspace"],
-            "state": row["state"],
+            "state": effective_state,
+            "last_durable_state": last_durable_state,
             "output": output_text,
             "output_chunk": output_text,
             "offset": offset,
@@ -753,9 +1361,15 @@ class Supervisor:
                 "pre_exec_refusal": pre_exec_refusal,
             },
             "verified": False,
-            "state_persisted": True,
+            "state_persisted": state_persisted,
             "journal_healthy": self.journal_healthy,
             "output_healthy": self.output_healthy,
+            "degraded": (
+                (not self.journal_healthy)
+                or (not self.output_healthy)
+                or (job_id in self._output_failures)
+                or (not state_persisted)
+            ),
             "supervisor_generation": self.generation,
         }
 

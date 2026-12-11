@@ -267,7 +267,7 @@ def test_supervisor_rejects_bad_token_and_unimplemented_submit(tmp_path):
                 assert resp["ok"] is False and resp["error"]["code"] == "unauthorized"
 
             with pytest.raises(ProtocolError) as excinfo:
-                client.request("submit", {"worker": "agy", "workspace": "w1", "prompt": "x"})
+                client.request("nonexistent_op", {"worker": "agy", "workspace": "w1", "prompt": "x"})
             assert excinfo.value.code == "unknown_op"
         finally:
             _stop_proc(proc, client)

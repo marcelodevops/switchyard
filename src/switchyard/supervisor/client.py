@@ -71,6 +71,34 @@ class SupervisorClient:
     def targets(self, *, timeout: float = 5.0) -> dict:
         return self.request("targets", timeout=timeout)
 
+    def submit(
+        self,
+        worker: str,
+        workspace: str,
+        prompt: str,
+        *,
+        timeout: float = 15.0,
+    ) -> dict:
+        return self.request(
+            "submit",
+            {"worker": worker, "workspace": workspace, "prompt": prompt},
+            timeout=timeout,
+        )
+
+    def wait(
+        self,
+        job_id: str,
+        timeout_seconds: float = 30.0,
+        *,
+        timeout: float | None = None,
+    ) -> dict:
+        sock_timeout = timeout if timeout is not None else max(timeout_seconds + 5.0, 10.0)
+        return self.request(
+            "wait",
+            {"job_id": job_id, "timeout_seconds": timeout_seconds},
+            timeout=sock_timeout,
+        )
+
     def list(self, *, timeout: float = 5.0) -> dict:
         return self.request("list", timeout=timeout)
 

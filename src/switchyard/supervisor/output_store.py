@@ -273,6 +273,25 @@ class OutputStore:
                     finalized=True,
                 )
 
+    def metadata(self, job_id: str) -> dict:
+        """Return durable output metadata without reading or decoding output bytes."""
+        validate_job_id(job_id)
+        with self._job_lock(job_id):
+            meta = self._read_meta(job_id)
+            log_path = self.log_path(job_id)
+            try:
+                total_bytes = log_path.stat().st_size
+            except FileNotFoundError:
+                total_bytes = 0
+            except OSError as exc:
+                raise OutputStorageError(f"cannot stat output file: {exc}") from exc
+            return {
+                "truncated": meta["truncated"] or total_bytes > self.max_job_bytes,
+                "dropped_bytes": meta["dropped_bytes"],
+                "finalized": meta["finalized"],
+                "total_bytes": total_bytes,
+            }
+
     def read(
         self,
         job_id: str,
