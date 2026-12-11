@@ -391,6 +391,7 @@ class Supervisor:
             self._reader_tasks: dict[str, asyncio.Task] = {}
             self._stdin_tasks: dict[str, asyncio.Task] = {}
             self._output_failures: set[str] = set()
+            self.unpersisted_jobs: set[str] = set()
             self.journal_healthy = True
             self.output_healthy = True
             self.started_monotonic = time.monotonic()
@@ -501,17 +502,14 @@ class Supervisor:
                     "receipt_state": verdict.state,
                     "receipt": evidence_json,
                 }
-            try:
-                self.store.transition(
-                    job_id,
-                    "unknown",
-                    row["output"],
-                    bool(row["truncated"]),
-                    reason,
-                    **extra,
-                )
-            except (OSError, sqlite3.Error):
-                self.journal_healthy = False
+            self._persist_transition(
+                job_id,
+                "unknown",
+                row["output"],
+                bool(row["truncated"]),
+                reason,
+                **extra,
+            )
 
     def prepare_launch(
         self,
@@ -725,20 +723,45 @@ class Supervisor:
             "platform": sys.platform,
         }
 
+    def _persist_transition(
+        self,
+        job_id: str,
+        state: str,
+        output: str = "",
+        truncated: bool = False,
+        reason: str = "",
+        **extra,
+    ) -> bool:
+        try:
+            self.store.transition(job_id, state, output, truncated, reason, **extra)
+        except (OSError, sqlite3.Error):
+            self.journal_healthy = False
+            self.unpersisted_jobs.add(job_id)
+            return False
+        self.unpersisted_jobs.discard(job_id)
+        return True
+
+    def _effective_job_state(self, row) -> tuple[str, bool, str]:
+        last_durable_state = row["state"]
+        state_persisted = row["job_id"] not in self.unpersisted_jobs
+        effective_state = "unknown" if not state_persisted else last_durable_state
+        return effective_state, state_persisted, last_durable_state
+
     def _list(self) -> dict:
-        jobs = [
-            {
+        jobs = []
+        for row in self.store.visible():
+            effective_state, state_persisted, last_durable_state = self._effective_job_state(row)
+            jobs.append({
                 "job_id": row["job_id"],
                 "worker": row["worker"],
                 "workspace": row["workspace"],
-                "state": row["state"],
+                "state": effective_state,
+                "state_persisted": state_persisted,
+                "last_durable_state": last_durable_state,
                 "quarantined": row["job_id"] in self._holders(Path(row["root"])),
-                "state_persisted": True,
                 "created_at": row["created_at"],
                 "updated_at": row["updated_at"],
-            }
-            for row in self.store.visible()
-        ]
+            })
         return {
             "jobs": jobs,
             "journal_healthy": self.journal_healthy,
@@ -758,13 +781,10 @@ class Supervisor:
             if row is not None:
                 self._reserve(Path(row["root"]), job_id)
                 if row["state"] not in UNRESOLVED_STATES:
-                    try:
-                        self.store.transition(
-                            job_id, "unknown", "", False,
-                            "output storage failed; worker outcome unconfirmed",
-                        )
-                    except (OSError, sqlite3.Error):
-                        self.journal_healthy = False
+                    self._persist_transition(
+                        job_id, "unknown", "", False,
+                        "output storage failed; worker outcome unconfirmed",
+                    )
             raise
 
     async def _await_receipt(
@@ -810,13 +830,10 @@ class Supervisor:
                         if row is not None:
                             self._reserve(Path(row["root"]), job_id)
                             if row["state"] not in UNRESOLVED_STATES:
-                                try:
-                                    self.store.transition(
-                                        job_id, "unknown", "", False,
-                                        "output storage failed; worker outcome unconfirmed",
-                                    )
-                                except (OSError, sqlite3.Error):
-                                    self.journal_healthy = False
+                                self._persist_transition(
+                                    job_id, "unknown", "", False,
+                                    "output storage failed; worker outcome unconfirmed",
+                                )
         finally:
             try:
                 pipe.close()
@@ -890,19 +907,16 @@ class Supervisor:
         )
         current = self.store.db.execute("SELECT state FROM jobs WHERE job_id=?", (job_id,)).fetchone()
         if current is None or current["state"] not in UNRESOLVED_STATES:
-            try:
-                self.store.transition(
-                    job_id,
-                    "unknown",
-                    "",
-                    False,
-                    reason,
-                    exit_code=popen.poll(),
-                    receipt_state=verdict.state,
-                    receipt=verdict.receipt.to_json() if verdict.receipt else None,
-                )
-            except (OSError, sqlite3.Error):
-                self.journal_healthy = False
+            self._persist_transition(
+                job_id,
+                "unknown",
+                "",
+                False,
+                reason,
+                exit_code=popen.poll(),
+                receipt_state=verdict.state,
+                receipt=verdict.receipt.to_json() if verdict.receipt else None,
+            )
         raise ProtocolError("launch_unverified", reason)
 
     async def _submit(self, args: dict) -> dict:
@@ -1019,19 +1033,16 @@ class Supervisor:
             )
             current = self.store.db.execute("SELECT state FROM jobs WHERE job_id=?", (job_id,)).fetchone()
             if current is None or current["state"] not in UNRESOLVED_STATES:
-                try:
-                    self.store.transition(
-                        job_id,
-                        "unknown",
-                        "",
-                        False,
-                        f"worker identity incomplete ({detail}); termination unverified,"
-                        " launch not adopted and not replayed",
-                        receipt_state=(receipt.OK if ident is None else receipt.MISMATCHED),
-                        receipt=verdict.receipt.to_json() if verdict.receipt else None,
-                    )
-                except (OSError, sqlite3.Error):
-                    self.journal_healthy = False
+                self._persist_transition(
+                    job_id,
+                    "unknown",
+                    "",
+                    False,
+                    f"worker identity incomplete ({detail}); termination unverified,"
+                    " launch not adopted and not replayed",
+                    receipt_state=(receipt.OK if ident is None else receipt.MISMATCHED),
+                    receipt=verdict.receipt.to_json() if verdict.receipt else None,
+                )
             raise ProtocolError(
                 "identity_unverified",
                 f"worker {job_id} could not be identified; termination unverified"
@@ -1039,28 +1050,8 @@ class Supervisor:
             )
 
         current = self.store.db.execute("SELECT state FROM jobs WHERE job_id=?", (job_id,)).fetchone()
-        if job_id in self._output_failures or (current is not None and current["state"] in UNRESOLVED_STATES):
-            raise ProtocolError(
-                "storage_unavailable",
-                f"worker {job_id} experienced output or state degradation during launch;"
-                " remaining in unresolved quarantined state",
-            )
-
-        try:
-            self.store.transition(
-                job_id,
-                "running",
-                "",
-                False,
-                "launched in a new session; launch receipt and identity corroborated",
-                worker_pid=ident.pid,
-                worker_start=ident.start_token,
-                worker_tag=ident.tag,
-                receipt_state=receipt.OK,
-                receipt=verdict.receipt.to_json() if verdict.receipt else None,
-            )
-        except (OSError, sqlite3.Error) as exc:
-            self.journal_healthy = False
+        if (not self.journal_healthy) or (job_id in self.unpersisted_jobs):
+            self.unpersisted_jobs.add(job_id)
             gone = await asyncio.to_thread(
                 _terminate_group, popen.pid, verify=ident.verify, reap=popen.poll
             )
@@ -1071,9 +1062,41 @@ class Supervisor:
                 status = "termination could not be established"
             raise ProtocolError(
                 "journal_unavailable",
-                f"journal write failed after launch: {exc}; worker {job_id}"
+                f"journal became unhealthy during launch; worker {job_id}"
                 f" {status} and its launch state is unknown (workspace quarantined)",
-            ) from exc
+            )
+        if job_id in self._output_failures or (current is not None and current["state"] in UNRESOLVED_STATES):
+            raise ProtocolError(
+                "storage_unavailable",
+                f"worker {job_id} experienced output or state degradation during launch;"
+                " remaining in unresolved quarantined state",
+            )
+
+        if not self._persist_transition(
+            job_id,
+            "running",
+            "",
+            False,
+            "launched in a new session; launch receipt and identity corroborated",
+            worker_pid=ident.pid,
+            worker_start=ident.start_token,
+            worker_tag=ident.tag,
+            receipt_state=receipt.OK,
+            receipt=verdict.receipt.to_json() if verdict.receipt else None,
+        ):
+            gone = await asyncio.to_thread(
+                _terminate_group, popen.pid, verify=ident.verify, reap=popen.poll
+            )
+            if gone:
+                await _reap(popen)
+                status = "was terminated"
+            else:
+                status = "termination could not be established"
+            raise ProtocolError(
+                "journal_unavailable",
+                f"journal write failed after launch; worker {job_id}"
+                f" {status} and its launch state is unknown (workspace quarantined)",
+            )
 
         monitor_task = asyncio.create_task(
             self._monitor(job_id, root, popen, ident, reader_task)
@@ -1099,18 +1122,15 @@ class Supervisor:
             if _group_exists(popen.pid):
                 # Descendants remain active in the process group: do NOT finalize
                 # output and do NOT release workspace quarantine.
-                try:
-                    self.store.transition(
-                        job_id,
-                        "orphaned",
-                        "",
-                        False,
-                        f"worker exited with code {exit_code} while descendants remain"
-                        " active in its process group; workspace quarantined, not replayed",
-                        exit_code=exit_code,
-                    )
-                except (OSError, sqlite3.Error):
-                    self.journal_healthy = False
+                self._persist_transition(
+                    job_id,
+                    "orphaned",
+                    "",
+                    False,
+                    f"worker exited with code {exit_code} while descendants remain"
+                    " active in its process group; workspace quarantined, not replayed",
+                    exit_code=exit_code,
+                )
                 return
 
             eof_confirmed = False
@@ -1122,18 +1142,15 @@ class Supervisor:
             if not eof_confirmed or _group_exists(popen.pid):
                 current = self.store.db.execute("SELECT state FROM jobs WHERE job_id=?", (job_id,)).fetchone()
                 if current is None or current["state"] not in UNRESOLVED_STATES:
-                    try:
-                        self.store.transition(
-                            job_id,
-                            "unknown",
-                            "",
-                            False,
-                            "worker exited while stdout/stderr pipe remained open (EOF unconfirmed);"
-                            " output not finalized and workspace quarantined",
-                            exit_code=exit_code,
-                        )
-                    except (OSError, sqlite3.Error):
-                        self.journal_healthy = False
+                    self._persist_transition(
+                        job_id,
+                        "unknown",
+                        "",
+                        False,
+                        "worker exited while stdout/stderr pipe remained open (EOF unconfirmed);"
+                        " output not finalized and workspace quarantined",
+                        exit_code=exit_code,
+                    )
                 return
 
             try:
@@ -1145,17 +1162,14 @@ class Supervisor:
             if job_id in self._output_failures:
                 current = self.store.db.execute("SELECT state FROM jobs WHERE job_id=?", (job_id,)).fetchone()
                 if current is None or current["state"] not in UNRESOLVED_STATES:
-                    try:
-                        self.store.transition(
-                            job_id,
-                            "unknown",
-                            "",
-                            False,
-                            "output storage failed; worker outcome unconfirmed",
-                            exit_code=exit_code,
-                        )
-                    except (OSError, sqlite3.Error):
-                        self.journal_healthy = False
+                    self._persist_transition(
+                        job_id,
+                        "unknown",
+                        "",
+                        False,
+                        "output storage failed; worker outcome unconfirmed",
+                        exit_code=exit_code,
+                    )
                 return
 
             current = self.store.db.execute("SELECT state FROM jobs WHERE job_id=?", (job_id,)).fetchone()
@@ -1174,44 +1188,35 @@ class Supervisor:
             except OutputStorageError:
                 self.output_healthy = False
                 self._output_failures.add(job_id)
-                try:
-                    self.store.transition(
-                        job_id,
-                        "unknown",
-                        "",
-                        False,
-                        "output metadata check failed; worker outcome unconfirmed",
-                        exit_code=exit_code,
-                    )
-                except (OSError, sqlite3.Error):
-                    self.journal_healthy = False
-                return
-            try:
-                self.store.transition(
+                self._persist_transition(
                     job_id,
-                    state,
+                    "unknown",
                     "",
-                    truncated,
-                    reason,
+                    False,
+                    "output metadata check failed; worker outcome unconfirmed",
                     exit_code=exit_code,
                 )
-            except (OSError, sqlite3.Error):
-                self.journal_healthy = False
+                return
+            if not self._persist_transition(
+                job_id,
+                state,
+                "",
+                truncated,
+                reason,
+                exit_code=exit_code,
+            ):
                 return
             self._release(root, job_id)
         except asyncio.CancelledError:
             raise
         except Exception:
-            try:
-                self.store.transition(
-                    job_id,
-                    "unknown",
-                    "",
-                    False,
-                    "supervisor failed while monitoring worker",
-                )
-            except (OSError, sqlite3.Error):
-                self.journal_healthy = False
+            self._persist_transition(
+                job_id,
+                "unknown",
+                "",
+                False,
+                "supervisor failed while monitoring worker",
+            )
         finally:
             self._monitor_tasks.pop(job_id, None)
 
@@ -1241,7 +1246,10 @@ class Supervisor:
         row = self.store.db.execute("SELECT * FROM jobs WHERE job_id=?", (job_id,)).fetchone()
         if row is None or row["forgotten"]:
             raise ProtocolError("unknown_job", "unknown job or invalid request")
-        if forget and row["state"] not in ("succeeded", "failed", "reconciled"):
+        if forget and (
+            row["job_id"] in self.unpersisted_jobs
+            or row["state"] not in ("succeeded", "failed", "reconciled")
+        ):
             raise ProtocolError("unresolved_job", "cannot forget an active or unresolved job")
         try:
             has_file = self.output_store.exists(job_id)
@@ -1315,12 +1323,14 @@ class Supervisor:
             pre_exec_refusal = "unknown"
 
         historical_state = row["receipt_state"]
+        effective_state, state_persisted, last_durable_state = self._effective_job_state(row)
 
         return {
             "job_id": row["job_id"],
             "worker": row["worker"],
             "workspace": row["workspace"],
-            "state": row["state"],
+            "state": effective_state,
+            "last_durable_state": last_durable_state,
             "output": output_text,
             "output_chunk": output_text,
             "offset": offset,
@@ -1351,10 +1361,15 @@ class Supervisor:
                 "pre_exec_refusal": pre_exec_refusal,
             },
             "verified": False,
-            "state_persisted": True,
+            "state_persisted": state_persisted,
             "journal_healthy": self.journal_healthy,
             "output_healthy": self.output_healthy,
-            "degraded": (not self.journal_healthy) or (not self.output_healthy) or (job_id in self._output_failures),
+            "degraded": (
+                (not self.journal_healthy)
+                or (not self.output_healthy)
+                or (job_id in self._output_failures)
+                or (not state_persisted)
+            ),
             "supervisor_generation": self.generation,
         }
 
