@@ -39,6 +39,13 @@ class JobStore:
 
     Never infer that a previous worker stopped just because the lock is free.
     SQLite transactions commit the snapshot and transition together.
+
+    Concurrency boundary:
+        All public JobStore read and write methods serialize on ``self._tx_lock``
+        so concurrent threads sharing one JobStore never observe uncommitted
+        writes and ``close()`` waits for in-flight operations.  Direct access
+        to ``self.db`` bypasses ``self._tx_lock`` and is only safe when no
+        concurrent JobStore operations are executing.
     """
 
     def __init__(self, path: Path, *, recover_on_open: bool = True):
@@ -67,6 +74,7 @@ class JobStore:
             finally:
                 os.close(db_fd)
             self._tx_lock = threading.RLock()
+            self._closed = False
             self.db = sqlite3.connect(path, check_same_thread=False)
             self.db.row_factory = sqlite3.Row
             self.db.execute("PRAGMA synchronous=FULL")
@@ -124,9 +132,17 @@ class JobStore:
                 if name not in present:
                     self.db.execute(f"ALTER TABLE jobs ADD COLUMN {name} {declaration}")
 
+    def _require_open(self) -> None:
+        if self._closed:
+            raise sqlite3.ProgrammingError("Cannot operate on a closed database.")
+
     def close(self):
-        self.db.close()
-        self.lock.close()
+        with self._tx_lock:
+            if self._closed:
+                return
+            self._closed = True
+            self.db.close()
+            self.lock.close()
 
     def create(
         self,
@@ -154,25 +170,27 @@ class JobStore:
                 generation=generation,
             )
         timestamp = now()
-        with self._tx_lock, self.db:
-            self.db.execute(
-                """INSERT INTO jobs
-                   (job_id,worker,workspace,root,prompt,state,
-                    launch_tag,launch_generation,generation,created_at,updated_at)
-                   VALUES (?,?,?,?,?,'queued',?,?,?,?,?)""",
-                (
-                    job_id, worker, workspace, str(root), prompt,
-                    launch_tag, launch_generation, generation, timestamp, timestamp,
-                ),
-            )
-            reason = (
-                f"accepted before execution; launch_tag={launch_tag!r} generation={launch_generation!r}"
-                if launch_tag is not None else "accepted before execution"
-            )
-            self.db.execute(
-                "INSERT INTO transitions(job_id,state,timestamp,reason) VALUES (?,?,?,?)",
-                (job_id, "queued", timestamp, reason),
-            )
+        with self._tx_lock:
+            self._require_open()
+            with self.db:
+                self.db.execute(
+                    """INSERT INTO jobs
+                       (job_id,worker,workspace,root,prompt,state,
+                        launch_tag,launch_generation,generation,created_at,updated_at)
+                       VALUES (?,?,?,?,?,'queued',?,?,?,?,?)""",
+                    (
+                        job_id, worker, workspace, str(root), prompt,
+                        launch_tag, launch_generation, generation, timestamp, timestamp,
+                    ),
+                )
+                reason = (
+                    f"accepted before execution; launch_tag={launch_tag!r} generation={launch_generation!r}"
+                    if launch_tag is not None else "accepted before execution"
+                )
+                self.db.execute(
+                    "INSERT INTO transitions(job_id,state,timestamp,reason) VALUES (?,?,?,?)",
+                    (job_id, "queued", timestamp, reason),
+                )
 
     def create_idempotent(
         self,
@@ -193,79 +211,83 @@ class JobStore:
             worker=worker, workspace=workspace, root=root, prompt=prompt
         )
         timestamp = now()
-        with self._tx_lock, self.db:
-            existing = self.db.execute(
-                """SELECT idempotency_key, request_fingerprint, job_id
-                   FROM idempotency_keys WHERE idempotency_key=?""",
-                (key,),
-            ).fetchone()
-            if existing is not None:
-                if existing["request_fingerprint"] != fingerprint:
-                    raise IdempotencyConflictError(
-                        f"idempotency_key {key!r} already used with a different request"
+        with self._tx_lock:
+            self._require_open()
+            with self.db:
+                existing = self.db.execute(
+                    """SELECT idempotency_key, request_fingerprint, job_id
+                       FROM idempotency_keys WHERE idempotency_key=?""",
+                    (key,),
+                ).fetchone()
+                if existing is not None:
+                    if existing["request_fingerprint"] != fingerprint:
+                        raise IdempotencyConflictError(
+                            f"idempotency_key {key!r} already used with a different request"
+                        )
+                    job_row = self.db.execute(
+                        "SELECT * FROM jobs WHERE job_id=?",
+                        (existing["job_id"],),
+                    ).fetchone()
+                    if job_row is None:
+                        raise sqlite3.IntegrityError(
+                            f"idempotency record for {key!r} references missing job {existing['job_id']!r}"
+                        )
+                    return IdempotentCreateResult(
+                        job=dict(job_row),
+                        created=False,
+                        replayed=True,
+                        idempotency_key=key,
+                        request_fingerprint=fingerprint,
                     )
+
+                self.db.execute(
+                    """INSERT INTO jobs
+                       (job_id,worker,workspace,root,prompt,state,
+                        launch_tag,launch_generation,generation,
+                        idempotency_key,request_fingerprint,created_at,updated_at)
+                       VALUES (?,?,?,?,?,'queued',?,?,?,?,?,?,?)""",
+                    (
+                        job_id, worker, workspace, str(root), prompt,
+                        launch_tag, launch_generation, generation,
+                        key, fingerprint, timestamp, timestamp,
+                    ),
+                )
+                reason = (
+                    f"accepted before execution; launch_tag={launch_tag!r} generation={launch_generation!r}"
+                    if launch_tag is not None else "accepted before execution"
+                )
+                self.db.execute(
+                    "INSERT INTO transitions(job_id,state,timestamp,reason) VALUES (?,?,?,?)",
+                    (job_id, "queued", timestamp, reason),
+                )
+                self.db.execute(
+                    """INSERT INTO idempotency_keys
+                       (idempotency_key, request_fingerprint, job_id, created_at)
+                       VALUES (?,?,?,?)""",
+                    (key, fingerprint, job_id, timestamp),
+                )
                 job_row = self.db.execute(
                     "SELECT * FROM jobs WHERE job_id=?",
-                    (existing["job_id"],),
+                    (job_id,),
                 ).fetchone()
-                if job_row is None:
-                    raise sqlite3.IntegrityError(
-                        f"idempotency record for {key!r} references missing job {existing['job_id']!r}"
-                    )
                 return IdempotentCreateResult(
                     job=dict(job_row),
-                    created=False,
-                    replayed=True,
+                    created=True,
+                    replayed=False,
                     idempotency_key=key,
                     request_fingerprint=fingerprint,
                 )
 
-            self.db.execute(
-                """INSERT INTO jobs
-                   (job_id,worker,workspace,root,prompt,state,
-                    launch_tag,launch_generation,generation,
-                    idempotency_key,request_fingerprint,created_at,updated_at)
-                   VALUES (?,?,?,?,?,'queued',?,?,?,?,?,?,?)""",
-                (
-                    job_id, worker, workspace, str(root), prompt,
-                    launch_tag, launch_generation, generation,
-                    key, fingerprint, timestamp, timestamp,
-                ),
-            )
-            reason = (
-                f"accepted before execution; launch_tag={launch_tag!r} generation={launch_generation!r}"
-                if launch_tag is not None else "accepted before execution"
-            )
-            self.db.execute(
-                "INSERT INTO transitions(job_id,state,timestamp,reason) VALUES (?,?,?,?)",
-                (job_id, "queued", timestamp, reason),
-            )
-            self.db.execute(
-                """INSERT INTO idempotency_keys
-                   (idempotency_key, request_fingerprint, job_id, created_at)
-                   VALUES (?,?,?,?)""",
-                (key, fingerprint, job_id, timestamp),
-            )
-            job_row = self.db.execute(
-                "SELECT * FROM jobs WHERE job_id=?",
-                (job_id,),
-            ).fetchone()
-            return IdempotentCreateResult(
-                job=dict(job_row),
-                created=True,
-                replayed=False,
-                idempotency_key=key,
-                request_fingerprint=fingerprint,
-            )
-
     def idempotency_record(self, idempotency_key: str) -> dict | None:
         key = validate_idempotency_key(idempotency_key)
-        row = self.db.execute(
-            """SELECT idempotency_key, request_fingerprint, job_id, created_at
-               FROM idempotency_keys WHERE idempotency_key=?""",
-            (key,),
-        ).fetchone()
-        return dict(row) if row is not None else None
+        with self._tx_lock:
+            self._require_open()
+            row = self.db.execute(
+                """SELECT idempotency_key, request_fingerprint, job_id, created_at
+                   FROM idempotency_keys WHERE idempotency_key=?""",
+                (key,),
+            ).fetchone()
+            return dict(row) if row is not None else None
 
     def _transition(
         self,
@@ -322,34 +344,42 @@ class JobStore:
         receipt_state: str | None = None,
         exit_code: int | None = None,
     ):
-        with self._tx_lock, self.db:
-            self._transition(
-                job_id,
-                state,
-                output,
-                truncated,
-                reason,
-                generation=generation,
-                worker_pid=worker_pid,
-                worker_start=worker_start,
-                worker_tag=worker_tag,
-                receipt=receipt,
-                receipt_state=receipt_state,
-                exit_code=exit_code,
-            )
+        with self._tx_lock:
+            self._require_open()
+            with self.db:
+                self._transition(
+                    job_id,
+                    state,
+                    output,
+                    truncated,
+                    reason,
+                    generation=generation,
+                    worker_pid=worker_pid,
+                    worker_start=worker_start,
+                    worker_tag=worker_tag,
+                    receipt=receipt,
+                    receipt_state=receipt_state,
+                    exit_code=exit_code,
+                )
 
     def visible(self):
-        return self.db.execute("SELECT * FROM jobs WHERE forgotten=0 ORDER BY created_at").fetchall()
+        with self._tx_lock:
+            self._require_open()
+            return self.db.execute("SELECT * FROM jobs WHERE forgotten=0 ORDER BY created_at").fetchall()
 
     def history(self, job_id):
-        return [dict(row) for row in self.db.execute(
-            "SELECT state,timestamp,reason FROM transitions WHERE job_id=? ORDER BY seq", (job_id,)
-        )]
+        with self._tx_lock:
+            self._require_open()
+            return [dict(row) for row in self.db.execute(
+                "SELECT state,timestamp,reason FROM transitions WHERE job_id=? ORDER BY seq", (job_id,)
+            )]
 
     def forget(self, job_id):
         # Preserve the historical record; remove it from normal polling/listing.
-        with self._tx_lock, self.db:
-            self.db.execute("UPDATE jobs SET forgotten=1 WHERE job_id=?", (job_id,))
+        with self._tx_lock:
+            self._require_open()
+            with self.db:
+                self.db.execute("UPDATE jobs SET forgotten=1 WHERE job_id=?", (job_id,))
 
     def reconcile(
         self,
@@ -364,29 +394,31 @@ class JobStore:
         if type(confirm_worker_stopped) is not bool or not confirm_worker_stopped:
             raise ValueError("explicit operator attestation (confirm_worker_stopped=True) is required")
         timestamp = now()
-        with self._tx_lock, self.db:
-            row = self.db.execute("SELECT state FROM jobs WHERE job_id=?", (job_id,)).fetchone()
-            if row is None:
-                raise ValueError("unknown job or invalid request")
-            prior_state = row["state"]
-            if prior_state == "reconciled":
-                raise ValueError("job is already reconciled")
-            if prior_state not in UNRESOLVED_STATES:
-                raise ValueError(f"job in state {prior_state!r} cannot be reconciled")
-            self.db.execute(
-                "UPDATE jobs SET state=?, updated_at=? WHERE job_id=?",
-                ("reconciled", timestamp, job_id),
-            )
-            self.db.execute(
-                "INSERT INTO transitions(job_id,state,timestamp,reason) VALUES (?,?,?,?)",
-                (job_id, "reconciled", timestamp, f"{decision}: {reason}"),
-            )
-            self.db.execute(
-                """INSERT INTO reconciliations
-                   (job_id, prior_state, decision, evidence, reason, reconciled_at)
-                   VALUES (?,?,?,?,?,?)""",
-                (job_id, prior_state, decision, evidence, reason, timestamp),
-            )
+        with self._tx_lock:
+            self._require_open()
+            with self.db:
+                row = self.db.execute("SELECT state FROM jobs WHERE job_id=?", (job_id,)).fetchone()
+                if row is None:
+                    raise ValueError("unknown job or invalid request")
+                prior_state = row["state"]
+                if prior_state == "reconciled":
+                    raise ValueError("job is already reconciled")
+                if prior_state not in UNRESOLVED_STATES:
+                    raise ValueError(f"job in state {prior_state!r} cannot be reconciled")
+                self.db.execute(
+                    "UPDATE jobs SET state=?, updated_at=? WHERE job_id=?",
+                    ("reconciled", timestamp, job_id),
+                )
+                self.db.execute(
+                    "INSERT INTO transitions(job_id,state,timestamp,reason) VALUES (?,?,?,?)",
+                    (job_id, "reconciled", timestamp, f"{decision}: {reason}"),
+                )
+                self.db.execute(
+                    """INSERT INTO reconciliations
+                       (job_id, prior_state, decision, evidence, reason, reconciled_at)
+                       VALUES (?,?,?,?,?,?)""",
+                    (job_id, prior_state, decision, evidence, reason, timestamp),
+                )
         return {
             "job_id": job_id,
             "prior_state": prior_state,
@@ -397,9 +429,11 @@ class JobStore:
         }
 
     def reconciliation(self, job_id: str) -> dict | None:
-        row = self.db.execute(
-            """SELECT prior_state, decision, evidence, reason, reconciled_at
-               FROM reconciliations WHERE job_id=?""",
-            (job_id,),
-        ).fetchone()
-        return dict(row) if row is not None else None
+        with self._tx_lock:
+            self._require_open()
+            row = self.db.execute(
+                """SELECT prior_state, decision, evidence, reason, reconciled_at
+                   FROM reconciliations WHERE job_id=?""",
+                (job_id,),
+            ).fetchone()
+            return dict(row) if row is not None else None
