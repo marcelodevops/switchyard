@@ -332,10 +332,11 @@ def test_acknowledge_retry_never_releases_another_jobs_workspace_ownership(tmp_p
     (workspace / ".git").mkdir()
 
     gate = tmp_path / "j2.gate"
+    gate_enabled = tmp_path / "j2.enabled"
     worker_bin = _make_worker_script(
         tmp_path / "worker_iso.py",
         "import pathlib, sys, time\n"
-        "if '--prompt' in sys.argv and sys.argv[sys.argv.index('--prompt') + 1] == 'job-2':\n"
+        f"if pathlib.Path({str(gate_enabled)!r}).exists():\n"
         f"    while not pathlib.Path({str(gate)!r}).exists():\n"
         "        time.sleep(0.02)\n"
         "print('ok', flush=True)\n",
@@ -352,7 +353,8 @@ def test_acknowledge_retry_never_releases_another_jobs_workspace_ownership(tmp_p
             assert client.wait(j1, timeout_seconds=5.0)["state"] == "succeeded"
             assert client.acknowledge(j1)["acknowledged"] is True
 
-            # Start job-2 which claims workspace ownership.
+            # Start job-2 which claims workspace ownership and blocks on gate.
+            gate_enabled.write_text("1")
             s2 = client.submit("fake-agy", "w1", "job-2")
             j2 = s2["job_id"]
             owner_before = lock_store.owner(workspace)
