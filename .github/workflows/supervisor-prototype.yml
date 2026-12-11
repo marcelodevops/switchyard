@@ -26,3 +26,9 @@ jobs:
         env:
           PYTHONPATH: .
         run: pytest experiments/crash_independent_output/tests -v
+      - name: Run both prototype suites together
+        env:
+          PYTHONPATH: .
+        run: >-
+          pytest experiments/crash_independent_output/tests
+          experiments/supervisor/tests -v
