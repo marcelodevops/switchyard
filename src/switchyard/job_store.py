@@ -27,6 +27,9 @@ MIGRATIONS = (
     ("exit_code", "INTEGER"),
     ("idempotency_key", "TEXT"),
     ("request_fingerprint", "TEXT"),
+    ("collector_pid", "INTEGER"),
+    ("collector_start", "TEXT"),
+    ("collector_state", "TEXT"),
 )
 
 
@@ -89,7 +92,8 @@ class JobStore:
                     launch_tag TEXT, launch_generation TEXT, generation TEXT,
                     worker_pid INTEGER, worker_start TEXT, worker_tag TEXT,
                     receipt TEXT, receipt_state TEXT, exit_code INTEGER,
-                    idempotency_key TEXT, request_fingerprint TEXT
+                    idempotency_key TEXT, request_fingerprint TEXT,
+                    collector_pid INTEGER, collector_start TEXT, collector_state TEXT
                 );
                 CREATE TABLE IF NOT EXISTS transitions (
                     seq INTEGER PRIMARY KEY, job_id TEXT NOT NULL,
@@ -304,6 +308,9 @@ class JobStore:
         receipt: str | None = None,
         receipt_state: str | None = None,
         exit_code: int | None = None,
+        collector_pid: int | None = None,
+        collector_start: str | None = None,
+        collector_state: str | None = None,
     ):
         timestamp = now()
         assignments = ["state=?", "output=?", "truncated=?", "updated_at=?"]
@@ -316,6 +323,9 @@ class JobStore:
             ("receipt", receipt),
             ("receipt_state", receipt_state),
             ("exit_code", exit_code),
+            ("collector_pid", collector_pid),
+            ("collector_start", collector_start),
+            ("collector_state", collector_state),
         ):
             if value is not None:
                 assignments.append(f"{column}=?")
@@ -343,6 +353,9 @@ class JobStore:
         receipt: str | None = None,
         receipt_state: str | None = None,
         exit_code: int | None = None,
+        collector_pid: int | None = None,
+        collector_start: str | None = None,
+        collector_state: str | None = None,
     ):
         with self._tx_lock:
             self._require_open()
@@ -360,6 +373,9 @@ class JobStore:
                     receipt=receipt,
                     receipt_state=receipt_state,
                     exit_code=exit_code,
+                    collector_pid=collector_pid,
+                    collector_start=collector_start,
+                    collector_state=collector_state,
                 )
 
     def visible(self):
