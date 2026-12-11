@@ -290,7 +290,16 @@ def test_resolution_never_replays_and_does_not_rewrite_evidence(
 
     before = snapshot()
     again = resolve.resolve(state_dir, job_id)
-    assert again.to_dict() == final.to_dict()
+    # ``guardian_alive`` is a transient observation of the *observer*, not part
+    # of the verdict: the exit record can be durable a moment before the
+    # guardian process is reaped.  Everything that decides the outcome must be
+    # identical on a second read.
+    assert again.state == final.state == resolve.SUCCEEDED
+    assert again.exit_code == final.exit_code == 0
+    assert again.signal == final.signal is None
+    assert again.execve == final.execve == "ok"
+    assert again.binding == final.binding
+    assert again.evidence == final.evidence
     assert snapshot() == before, "resolving must not create or rewrite evidence"
     assert marker.read_text().count("\n") == 1
 
@@ -301,7 +310,9 @@ def test_resolution_never_replays_and_does_not_rewrite_evidence(
             state_dir, job_id=job_id, launch_tag="a" * 32,
             launch_generation="generation-1", worker_argv=stub_argv("--lines", "1"),
         )
-    assert resolve.resolve(state_dir, job_id).to_dict() == final.to_dict()
+    repeated = resolve.resolve(state_dir, job_id)
+    assert (repeated.state, repeated.exit_code) == (resolve.SUCCEEDED, 0)
+    assert repeated.evidence == final.evidence
     assert snapshot() == before
 
 

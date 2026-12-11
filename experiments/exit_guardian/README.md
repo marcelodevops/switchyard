@@ -160,7 +160,7 @@ statuses. No model, network, Pipebridge or AI CLI is involved.
 | `test_missing_durability_confirmation_fails_closed` | deleting the exit record's confirmation makes the outcome `unknown` |
 | `test_contradictory_worker_identity_fails_closed` | an exit record naming a different worker than the exec record is `unknown` |
 | `test_a_killed_guardian_leaves_the_outcome_unknown` | killing the guardian while the worker runs yields `unknown`, even with a growing log |
-| `test_resolution_never_replays_and_does_not_rewrite_evidence` | resolving twice is identical and writes nothing; a second launch of the job is refused |
+| `test_resolution_never_replays_and_does_not_rewrite_evidence` | resolving twice returns the same verdict and writes nothing; a second launch of the job is refused |
 | `test_missing_expectation_is_unknown_not_success` | nothing to bind to resolves to `unknown` and writes nothing |
 
 ## Architecture tradeoffs
