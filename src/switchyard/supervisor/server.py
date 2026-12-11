@@ -38,6 +38,12 @@ from ..job_store import JobStore, UNRESOLVED_STATES
 from ..json_cli_worker import CodexWorker, OpenCodeWorker
 from ..qoder_worker import QoderWorker
 from ..registry import WorkerRegistry
+from ..workspace_lock import (
+    WorkspaceBusyError,
+    WorkspaceLockError,
+    WorkspaceLockStore,
+    canonical_workspace_root,
+)
 from . import collector, identity, receipt
 from .output_store import (
     DEFAULT_MAX_JOB_BYTES, DEFAULT_MAX_READ_BYTES, DEFAULT_READ_BYTES,
@@ -303,6 +309,8 @@ def load_config(path: Path) -> SupervisorConfig:
         if not isinstance(workers_cfg, str) or not Path(workers_cfg).is_absolute():
             raise ValueError("workers_config must be an absolute path")
         workers_path = Path(workers_cfg)
+    if "workspace_lock_dir" in sup:
+        raise ValueError("workspace_lock_dir is not configurable; authoritative lock domain is fixed")
     heartbeat_interval = sup.get("heartbeat_interval", 0.25)
     if type(heartbeat_interval) not in (int, float) or not 0.05 <= heartbeat_interval <= 60:
         raise ValueError("heartbeat_interval must be between 0.05 and 60 seconds")
@@ -383,6 +391,7 @@ class Supervisor:
             # Reuses JobStore directly: enforces single-owner flock on <state_db>.lock
             # + legacy DB lock probe; Supervisor runs receipt-aware startup recovery.
             self.store = JobStore(config.state_db, recover_on_open=False)
+            self.workspace_locks = WorkspaceLockStore()
             self.output_store = OutputStore(
                 self.config.state_dir / "logs",
                 max_job_bytes=config.max_output_bytes,
@@ -477,7 +486,17 @@ class Supervisor:
             root = Path(row["root"])
             state = row["state"]
             if state in ("queued", "running", *UNRESOLVED_STATES):
-                self._reserve(root, job_id)
+                self._reserve(root, job_id, recover=True)
+            elif state in ("succeeded", "failed", "reconciled"):
+                try:
+                    self.workspace_locks.release(
+                        root,
+                        job_id,
+                        state_db=self.config.state_db,
+                        workspace_id=row["workspace_id"] if "workspace_id" in row.keys() else None,
+                    )
+                except WorkspaceLockError:
+                    pass
             if state not in ("queued", "running"):
                 continue
             verdict, ident = self._launch_evidence(row, live=True)
@@ -525,34 +544,54 @@ class Supervisor:
         prompt: str,
         *,
         idempotency_key: str | None = None,
+        exclusive: bool = False,
     ) -> dict:
         """Atomically persist launch tag and generation before any process is spawned."""
         launch_tag = secrets.token_hex(16)
         launch_generation = self.generation
         receipt_path = receipt.path_for(self.config.state_dir, job_id)
+        canonical = canonical_workspace_root(root)
+        owner_rec = self.workspace_locks.acquire(
+            canonical,
+            job_id,
+            state_dir=self.config.state_dir,
+            state_db=self.config.state_db,
+            supervisor_generation=self.generation,
+            exclusive_same_db=exclusive,
+        )
         try:
             create_res = self.store.create(
                 job_id,
                 worker,
                 workspace,
-                root,
+                canonical,
                 prompt,
                 launch_tag=launch_tag,
                 launch_generation=launch_generation,
                 generation=self.generation,
                 idempotency_key=idempotency_key,
+                workspace_id=owner_rec.workspace_id,
+                workspace_lock_domain=owner_rec.lock_domain,
             )
         except (OSError, sqlite3.Error):
             self.journal_healthy = False
+            try:
+                self.workspace_locks.release(canonical, job_id, state_db=self.config.state_db)
+            except WorkspaceLockError:
+                pass
             raise
         if create_res is not None and create_res.replayed:
+            try:
+                self.workspace_locks.release(canonical, job_id, state_db=self.config.state_db)
+            except WorkspaceLockError:
+                pass
             return {
                 "job_id": create_res.job_id,
                 "created": False,
                 "replayed": True,
                 "job": create_res.job,
             }
-        self._reserve(Path(root), job_id)
+        self.reservations.setdefault(canonical, set()).add(job_id)
         return {
             "job_id": job_id,
             "created": True,
@@ -576,19 +615,44 @@ class Supervisor:
         verdict, _ = self._launch_evidence(row, live=live)
         return verdict
 
-    def _reserve(self, root: Path, job_id: str) -> None:
-        self.reservations.setdefault(root, set()).add(job_id)
+    def _reserve(self, root: Path, job_id: str, *, recover: bool = False) -> None:
+        canonical = Path(root).expanduser().resolve(strict=False)
+        try:
+            resolved = canonical_workspace_root(canonical)
+            self.workspace_locks.acquire(
+                resolved,
+                job_id,
+                state_dir=self.config.state_dir,
+                state_db=self.config.state_db,
+                supervisor_generation=self.generation,
+                exclusive_same_db=not recover,
+            )
+            canonical = resolved
+        except (WorkspaceBusyError, WorkspaceLockError):
+            if not recover:
+                raise
+        self.reservations.setdefault(canonical, set()).add(job_id)
 
     def _release(self, root: Path, job_id: str) -> None:
-        owners = self.reservations.get(root)
-        if owners is None:
-            return
-        owners.discard(job_id)
-        if not owners:
-            self.reservations.pop(root, None)
+        canonical = Path(root).expanduser().resolve(strict=False)
+        owners = self.reservations.get(canonical)
+        if owners is not None:
+            owners.discard(job_id)
+            if not owners:
+                self.reservations.pop(canonical, None)
+        self.workspace_locks.release(canonical, job_id, state_db=self.config.state_db)
 
-    def _holders(self, root: Path) -> frozenset[str]:
-        return frozenset(self.reservations.get(root, ()))
+    def _holders(self, root: Path, *, expected_lock_domain: str | None = None) -> frozenset[str]:
+        canonical = Path(root).expanduser().resolve(strict=False)
+        owners = set(self.reservations.get(canonical, ()))
+        if (not canonical.exists() or not (canonical / ".git").exists()) and expected_lock_domain is None:
+            return frozenset(owners)
+        ext_owner = self.workspace_locks.owner(canonical, expected_lock_domain=expected_lock_domain)
+        if ext_owner is not None:
+            for jid in ext_owner.get("job_ids") or [ext_owner["job_id"]]:
+                if isinstance(jid, str) and jid:
+                    owners.add(jid)
+        return frozenset(owners)
 
     def _write_token(self) -> None:
         path = self.config.state_dir / "token"
@@ -768,6 +832,14 @@ class Supervisor:
         jobs = []
         for row in self.store.visible():
             effective_state, state_persisted, last_durable_state = self._effective_job_state(row)
+            expected_domain = row["workspace_lock_domain"] if "workspace_lock_domain" in row.keys() else None
+            try:
+                quarantined = row["job_id"] in self._holders(
+                    Path(row["root"]),
+                    expected_lock_domain=expected_domain if (Path(row["root"]) / ".git").exists() else None,
+                )
+            except WorkspaceLockError:
+                quarantined = True
             jobs.append({
                 "job_id": row["job_id"],
                 "worker": row["worker"],
@@ -775,7 +847,7 @@ class Supervisor:
                 "state": effective_state,
                 "state_persisted": state_persisted,
                 "last_durable_state": last_durable_state,
-                "quarantined": row["job_id"] in self._holders(Path(row["root"])),
+                "quarantined": quarantined,
                 "created_at": row["created_at"],
                 "updated_at": row["updated_at"],
             })
@@ -980,8 +1052,11 @@ class Supervisor:
             raise ProtocolError("unknown_workspace", "workspace is not configured")
         if not root.is_dir() or not (root / ".git").exists():
             raise ProtocolError("invalid_workspace", "configured workspace is no longer valid")
-
-        holders = self._holders(root)
+        try:
+            root = canonical_workspace_root(root)
+            holders = self._holders(root)
+        except WorkspaceLockError as exc:
+            raise ProtocolError("workspace_unavailable", str(exc)) from exc
         if holders:
             raise ProtocolError(
                 "workspace_busy",
@@ -995,8 +1070,12 @@ class Supervisor:
         job_id = uuid.uuid4().hex
         try:
             prep = self.prepare_launch(
-                job_id, worker, workspace, root, prompt, idempotency_key=raw_key
+                job_id, worker, workspace, root, prompt, idempotency_key=raw_key, exclusive=True
             )
+        except WorkspaceBusyError as exc:
+            raise ProtocolError("workspace_busy", str(exc)) from exc
+        except WorkspaceLockError as exc:
+            raise ProtocolError("workspace_unavailable", str(exc)) from exc
         except IdempotencyConflictError as exc:
             raise ProtocolError("idempotency_conflict", str(exc)) from exc
         except (OSError, sqlite3.Error) as exc:
@@ -1635,6 +1714,14 @@ class Supervisor:
             or (current_collector_state in ("storage_failed", "failed", "spawn_failed", "dead"))
             or (historical_collector_state == "ready" and collector_alive is False)
         )
+        try:
+            expected_domain = row["workspace_lock_domain"] if "workspace_lock_domain" in row.keys() else None
+            quarantined = row["job_id"] in self._holders(
+                Path(row["root"]),
+                expected_lock_domain=expected_domain if (Path(row["root"]) / ".git").exists() else None,
+            )
+        except WorkspaceLockError:
+            quarantined = True
 
         return {
             "job_id": row["job_id"],
@@ -1653,7 +1740,7 @@ class Supervisor:
             "invalid_utf8_bytes": invalid_utf8_bytes,
             "finalized": finalized,
             "output_incomplete": output_incomplete,
-            "quarantined": row["job_id"] in self._holders(Path(row["root"])),
+            "quarantined": quarantined,
             "reconciliation": self.store.reconciliation(job_id),
             "history": self.store.history(job_id),
             "worker_alive": worker_alive,
