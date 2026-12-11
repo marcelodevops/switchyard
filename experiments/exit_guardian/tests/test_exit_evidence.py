@@ -1,0 +1,312 @@
+"""Crash-recovery tests: real guardian, real worker, real SIGKILL.
+
+Each test starts a killable supervisor stand-in (``launch.py``), lets real
+processes run, kills the supervisor, and then asks the resolver what happened.
+No model, network, Pipebridge checkout or AI CLI is involved.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import signal
+import subprocess
+import sys
+import time
+
+import pytest
+
+from experiments.exit_guardian import evidence, identity, launch, resolve
+from experiments.exit_guardian.tests.conftest import (
+    ROOT, child_env, record, start_supervisor, stub_argv, wait_record,
+    wait_state, wait_until, worker_pid,
+)
+
+
+def test_worker_and_exit_evidence_survive_supervisor_sigkill(
+    state_dir, tmp_path, supervisors, stray_pids
+):
+    """The core claim: the supervisor dies, the worker finishes, and a
+    restarted reader still gets the real exit status."""
+    marker = tmp_path / "launches"
+    progress = tmp_path / "progress"
+    job_id = "job-sigkill"
+    supervisor = start_supervisor(state_dir, job_id, stub_argv(
+        "--lines", "80", "--interval", "0.05",
+        "--marker", str(marker), "--progress", str(progress),
+    ))
+    supervisors.append(supervisor)
+    exec_payload = wait_record(state_dir, job_id, evidence.KIND_EXEC)
+    assert exec_payload["execve"] == "ok"
+    pid = exec_payload["worker"]["pid"]
+    stray_pids.append(pid)
+    wait_until(progress.exists)
+
+    supervisor.kill()
+
+    assert identity.is_running(pid), "the worker must outlive its supervisor"
+    before = progress.read_text().count("\n")
+    time.sleep(0.4)
+    assert progress.read_text().count("\n") > before, "the worker stopped with the supervisor"
+
+    # Output may still be growing, but the launch and exec evidence already
+    # bind the live worker to the persisted expectation.
+    interim = resolve.resolve(state_dir, job_id)
+    assert interim.state == resolve.PENDING, interim
+    assert interim.execve == "ok"
+
+    final = wait_state(state_dir, job_id, {resolve.SUCCEEDED}, timeout=30)
+    assert final.state == resolve.SUCCEEDED
+    assert final.exit_code == 0
+    assert final.execve == "ok"
+    assert final.binding == {
+        "job_id": job_id, "launch_tag": "a" * 32, "launch_generation": "generation-1",
+    }
+    assert final.evidence["exit"]["worker_log_bytes"] > 0
+    assert marker.read_text().count("\n") == 1, "the job must never be replayed"
+
+
+def test_nonzero_exit_is_a_failure_not_a_completion(
+    state_dir, supervisors, stray_pids, tmp_path
+):
+    job_id = "job-nonzero"
+    supervisor = start_supervisor(state_dir, job_id, stub_argv(
+        "--lines", "1", "--interval", "0", "--hold", "0.8", "--exit-code", "7",
+        "--marker", str(tmp_path / "marker"),
+    ))
+    supervisors.append(supervisor)
+    stray_pids.append(worker_pid(state_dir, job_id))
+    supervisor.kill()
+
+    final = wait_state(state_dir, job_id, {resolve.FAILED}, timeout=30)
+    assert final.state == resolve.FAILED
+    assert final.exit_code == 7
+    assert final.execve == "ok"
+
+
+def test_signal_termination_is_distinguished_from_a_normal_exit(
+    state_dir, supervisors, stray_pids, tmp_path
+):
+    job_id = "job-signal"
+    supervisor = start_supervisor(state_dir, job_id, stub_argv(
+        "--lines", "1", "--interval", "0", "--hold", "0.3", "--signal", "9",
+        "--marker", str(tmp_path / "marker"),
+    ))
+    supervisors.append(supervisor)
+    stray_pids.append(worker_pid(state_dir, job_id))
+    supervisor.kill()
+
+    final = wait_state(state_dir, job_id, {resolve.SIGNALLED}, timeout=30)
+    assert final.state == resolve.SIGNALLED
+    assert final.signal == 9
+    assert final.exit_code is None
+    assert final.execve == "ok"
+
+
+def test_exec_refusal_is_durable_and_the_worker_task_never_runs(
+    state_dir, supervisors
+):
+    job_id = "job-exec-refused"
+    missing = str(state_dir.parent / "no-such-worker-command")
+    supervisor = start_supervisor(
+        state_dir, job_id, [missing], hold=30,
+    )
+    supervisors.append(supervisor)
+
+    exec_payload = wait_record(state_dir, job_id, evidence.KIND_EXEC)
+    assert exec_payload["execve"] == "refused"
+    assert exec_payload["errno_name"] == "ENOENT"
+
+    resolution = resolve.resolve(state_dir, job_id)
+    assert resolution.state == resolve.EXEC_REFUSED, resolution
+    assert record(state_dir, job_id, evidence.KIND_EXIT).state == evidence.MISSING
+    assert evidence.worker_log_path(state_dir, job_id).stat().st_size == 0
+    wait_until(lambda: not identity.is_running(supervisor.guardian_pid))
+
+
+def _run_guardian(state_dir, job_id, worker_argv, *, tag="a" * 32,
+                  generation="generation-1"):
+    environment = child_env({
+        "SWITCHYARD_EXIT_STATE_DIR": str(state_dir),
+        "SWITCHYARD_EXIT_JOB_ID": job_id,
+        "SWITCHYARD_LAUNCH_TAG": tag,
+        "SWITCHYARD_LAUNCH_GENERATION": generation,
+        "SWITCHYARD_WORKER_LOG": str(evidence.worker_log_path(state_dir, job_id)),
+    })
+    return subprocess.run(
+        [sys.executable, "-P", str(launch.GUARDIAN), *worker_argv],
+        cwd=str(ROOT), env=environment, capture_output=True, text=True, timeout=30,
+    )
+
+
+def test_launcher_refusal_is_recorded_and_never_starts_the_worker(state_dir, tmp_path):
+    """A guardian whose worker command disagrees with the persisted expectation
+    refuses, records why, and never forks the worker."""
+    job_id = "job-preflight-refused"
+    expected_argv = stub_argv("--lines", "1", "--marker", str(tmp_path / "marker"))
+    launch.prepare(
+        state_dir, job_id=job_id, launch_tag="a" * 32,
+        launch_generation="generation-1", worker_argv=expected_argv,
+    )
+    completed = _run_guardian(
+        state_dir, job_id, [*expected_argv, "--exit-code", "9"],
+    )
+    assert completed.returncode == 78, completed.stderr
+    assert "worker command" in completed.stderr
+
+    resolution = resolve.resolve(state_dir, job_id)
+    assert resolution.state == resolve.REFUSED, resolution
+    assert record(state_dir, job_id, evidence.KIND_LAUNCH).state == evidence.MISSING
+    assert record(state_dir, job_id, evidence.KIND_EXEC).state == evidence.MISSING
+    assert not (tmp_path / "marker").exists(), "no worker task may run"
+
+
+def test_a_refusal_that_disagrees_with_the_expectation_is_not_evidence(
+    state_dir, tmp_path
+):
+    """A refusal is bound to the authoritative launch identity like any other
+    record: one that names a different launch tag stays unresolved."""
+    job_id = "job-unbound-refusal"
+    worker_argv = stub_argv("--lines", "1", "--marker", str(tmp_path / "marker"))
+    launch.prepare(
+        state_dir, job_id=job_id, launch_tag="a" * 32,
+        launch_generation="generation-1", worker_argv=worker_argv,
+    )
+    completed = _run_guardian(state_dir, job_id, worker_argv, tag="b" * 32)
+    assert completed.returncode == 78, completed.stderr
+
+    resolution = resolve.resolve(state_dir, job_id)
+    assert resolution.state == resolve.UNKNOWN, resolution
+    assert "refusal record disagrees" in resolution.detail
+    assert resolution.resolved is False
+    assert not (tmp_path / "marker").exists(), "no worker task may run"
+
+
+def test_output_closure_alone_is_not_completion(state_dir, tmp_path, supervisors):
+    """A worker that closes stdout/stderr early is *not* successful: only the
+    durable exit record may say what happened."""
+    job_id = "job-early-eof"
+    ready = tmp_path / "output-closed"
+    supervisor = start_supervisor(state_dir, job_id, stub_argv(
+        "--lines", "1", "--interval", "0", "--close-early",
+        "--hold", "1.5", "--ready", str(ready), "--exit-code", "4",
+    ))
+    supervisors.append(supervisor)
+    wait_until(ready.exists, timeout=20)
+
+    log = evidence.worker_log_path(state_dir, job_id)
+    assert "line-0" in log.read_text(encoding="utf-8", errors="replace")
+    closed_but_running = resolve.resolve(state_dir, job_id)
+    assert closed_but_running.state == resolve.PENDING, closed_but_running
+    assert closed_but_running.state != resolve.SUCCEEDED
+    assert "exit evidence" in closed_but_running.detail
+
+    final = wait_state(state_dir, job_id, {resolve.FAILED}, timeout=30)
+    assert final.state == resolve.FAILED
+    assert final.exit_code == 4
+
+
+def test_missing_durability_confirmation_fails_closed(state_dir, supervisors):
+    job_id = "job-unconfirmed"
+    supervisor = start_supervisor(state_dir, job_id, stub_argv(
+        "--lines", "1", "--interval", "0",
+    ))
+    supervisors.append(supervisor)
+    wait_record(state_dir, job_id, evidence.KIND_EXIT)
+    wait_until(lambda: not identity.is_running(supervisor.guardian_pid))
+
+    exit_path = evidence.exit_path(state_dir, job_id)
+    evidence.commit_path(exit_path).unlink()
+
+    resolution = resolve.resolve(state_dir, job_id)
+    assert resolution.state == resolve.UNKNOWN, resolution
+    assert "unconfirmed" in resolution.detail
+    assert resolution.resolved is False
+
+
+def test_contradictory_worker_identity_fails_closed(state_dir, supervisors):
+    job_id = "job-contradiction"
+    supervisor = start_supervisor(state_dir, job_id, stub_argv(
+        "--lines", "1", "--interval", "0",
+    ))
+    supervisors.append(supervisor)
+    wait_record(state_dir, job_id, evidence.KIND_EXIT)
+    wait_until(lambda: not identity.is_running(supervisor.guardian_pid))
+
+    exit_path = evidence.exit_path(state_dir, job_id)
+    payload = json.loads(exit_path.read_text())
+    payload["worker"] = {
+        **payload["worker"], "pid": payload["worker"]["pid"] + 1,
+    }
+    body = (json.dumps(payload, sort_keys=True) + "\n").encode("utf-8")
+    exit_path.write_bytes(body)
+    evidence.commit_path(exit_path).write_text(
+        hashlib.sha256(body).hexdigest() + "\n", encoding="ascii",
+    )
+
+    resolution = resolve.resolve(state_dir, job_id)
+    assert resolution.state == resolve.UNKNOWN, resolution
+    assert "different worker" in resolution.detail
+
+
+def test_a_killed_guardian_leaves_the_outcome_unknown(state_dir, supervisors, stray_pids):
+    """Killing the only process that could ``waitpid`` the worker must make the
+    outcome unknowable - never a success inferred from the log."""
+    job_id = "job-dead-guardian"
+    supervisor = start_supervisor(state_dir, job_id, stub_argv(
+        "--lines", "1", "--interval", "0", "--hold", "30",
+    ))
+    supervisors.append(supervisor)
+    pid = worker_pid(state_dir, job_id)
+    stray_pids.append(pid)
+
+    os.kill(supervisor.guardian_pid, signal.SIGKILL)
+    supervisor.kill()  # so the guardian is reparented and reaped, as after a crash
+    wait_until(lambda: not identity.is_running(supervisor.guardian_pid))
+    assert identity.is_running(pid), "the worker is still running"
+
+    resolution = resolve.resolve(state_dir, job_id)
+    assert resolution.state == resolve.UNKNOWN, resolution
+    assert "guardian is gone" in resolution.detail
+    assert resolution.resolved is False
+
+
+def test_resolution_never_replays_and_does_not_rewrite_evidence(
+    state_dir, supervisors, tmp_path
+):
+    job_id = "job-no-replay"
+    marker = tmp_path / "marker"
+    supervisor = start_supervisor(state_dir, job_id, stub_argv(
+        "--lines", "1", "--interval", "0", "--marker", str(marker),
+    ))
+    supervisors.append(supervisor)
+    final = wait_state(state_dir, job_id, {resolve.SUCCEEDED}, timeout=30)
+
+    def snapshot() -> set[str]:
+        return {
+            str(path.relative_to(state_dir))
+            for path in state_dir.rglob("*") if path.is_file()
+        }
+
+    before = snapshot()
+    again = resolve.resolve(state_dir, job_id)
+    assert again.to_dict() == final.to_dict()
+    assert snapshot() == before, "resolving must not create or rewrite evidence"
+    assert marker.read_text().count("\n") == 1
+
+    # A second launch of the same job is refused before any process starts,
+    # and the refusal must not damage the evidence that already exists.
+    with pytest.raises(evidence.EvidenceExists):
+        launch.prepare(
+            state_dir, job_id=job_id, launch_tag="a" * 32,
+            launch_generation="generation-1", worker_argv=stub_argv("--lines", "1"),
+        )
+    assert resolve.resolve(state_dir, job_id).to_dict() == final.to_dict()
+    assert snapshot() == before
+
+
+def test_missing_expectation_is_unknown_not_success(state_dir):
+    resolution = resolve.resolve(state_dir, "never-launched")
+    assert resolution.state == resolve.UNKNOWN
+    assert "expectation" in resolution.detail
+    assert not list(state_dir.rglob("*.json")), "resolving must not write evidence"
