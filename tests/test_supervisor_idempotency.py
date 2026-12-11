@@ -407,3 +407,123 @@ def test_journal_failure_fails_closed_and_no_key_backward_compatible(tmp_path: P
             sup.close()
     finally:
         shutil.rmtree(state_dir, ignore_errors=True)
+
+
+def test_replay_after_workspace_removal_worker_removal_and_remapping(tmp_path: Path) -> None:
+    """Historical jobs replay even if .git/workspace/worker is removed, and conflict if workspace is remapped."""
+    state_dir = _make_state_dir()
+    workspace1 = tmp_path / "ws1"
+    workspace1.mkdir()
+    (workspace1 / ".git").mkdir()
+    workspace2 = tmp_path / "ws2"
+    workspace2.mkdir()
+    (workspace2 / ".git").mkdir()
+
+    worker_bin = _make_worker_script(
+        tmp_path / "worker_hist.py",
+        "print('historical ok', flush=True)\n",
+    )
+    workers_cfg = _write_workers_toml(tmp_path / "workers.toml", worker_bin)
+    cfg_path = _write_supervisor_toml(state_dir, workspace1, workers_cfg)
+
+    try:
+        # 1. Run job to completion, then remove workspace1/.git -> replay still succeeds.
+        proc1, client1 = _start_supervisor_proc(cfg_path, state_dir)
+        try:
+            sub = client1.submit("fake-agy", "w1", "historical task", idempotency_key="hist-1")
+            job_id = sub["job_id"]
+            done = client1.wait(job_id, timeout_seconds=10.0)
+            assert done["state"] == "succeeded"
+
+            shutil.rmtree(workspace1 / ".git")
+            replay_no_git = client1.submit("fake-agy", "w1", "historical task", idempotency_key="hist-1")
+            assert replay_no_git["created"] is False
+            assert replay_no_git["replayed"] is True
+            assert replay_no_git["job_id"] == job_id
+
+            # Conflict detection still works even when workspace .git is gone.
+            with pytest.raises(ProtocolError) as conflict_err:
+                client1.submit("fake-agy", "w1", "different prompt", idempotency_key="hist-1")
+            assert conflict_err.value.code == "idempotency_conflict"
+        finally:
+            _stop_proc(proc1, client1)
+
+        # 2. Restart supervisor with worker disabled/removed and workspace1 replaced by workspace2 for "w2".
+        workers_disabled = tmp_path / "workers_disabled.toml"
+        workers_disabled.write_text(
+            "\n".join([
+                "[[workers]]",
+                'name = "other-worker"',
+                'kind = "agy"',
+                'capabilities = ["code"]',
+                f"bin_path = {json.dumps(str(worker_bin))}",
+                "available = false",
+            ]) + "\n",
+            encoding="utf-8",
+        )
+        cfg_removed_ws = _write_supervisor_toml(state_dir, workspace2, workers_disabled)
+        # Re-map "w2" only (so "w1" is no longer in config.workspaces)
+        cfg_removed_ws.write_text(
+            "\n".join([
+                "[supervisor]",
+                f"state_dir = {json.dumps(str(state_dir))}",
+                f"workers_config = {json.dumps(str(workers_disabled))}",
+                "heartbeat_interval = 0.05",
+                "[workspaces]",
+                f"w2 = {json.dumps(str(workspace2))}",
+            ]) + "\n",
+            encoding="utf-8",
+        )
+        proc2, client2 = _start_supervisor_proc(cfg_removed_ws, state_dir)
+        try:
+            replay_after_restart = client2.submit(
+                "fake-agy", "w1", "historical task", idempotency_key="hist-1"
+            )
+            assert replay_after_restart["created"] is False
+            assert replay_after_restart["replayed"] is True
+            assert replay_after_restart["job_id"] == job_id
+        finally:
+            _stop_proc(proc2, client2)
+
+        # 3. Remap workspace alias "w1" to workspace2 -> must raise idempotency_conflict and never start new work.
+        cfg_remapped = _write_supervisor_toml(state_dir, workspace2, workers_cfg)
+        proc3, client3 = _start_supervisor_proc(cfg_remapped, state_dir)
+        try:
+            with pytest.raises(ProtocolError) as remap_err:
+                client3.submit("fake-agy", "w1", "historical task", idempotency_key="hist-1")
+            assert remap_err.value.code == "idempotency_conflict"
+            assert len(client3.list()["jobs"]) == 1
+        finally:
+            _stop_proc(proc3, client3)
+    finally:
+        shutil.rmtree(state_dir, ignore_errors=True)
+
+
+def test_wait_uses_effective_job_state_for_unpersisted_jobs(tmp_path: Path) -> None:
+    """_wait must return promptly with effective state=unknown when job is in unpersisted_jobs."""
+    import asyncio
+
+    state_dir = _make_state_dir()
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    (workspace / ".git").mkdir()
+    worker_bin = _make_worker_script(tmp_path / "w.py", "print('ok')\n")
+    workers_cfg = _write_workers_toml(tmp_path / "workers.toml", worker_bin)
+    cfg_path = _write_supervisor_toml(state_dir, workspace, workers_cfg)
+
+    try:
+        sup = Supervisor(load_config(cfg_path))
+        try:
+            sup.store.create("unpersisted-1", "fake-agy", "w1", workspace, "task")
+            sup.unpersisted_jobs.add("unpersisted-1")
+            t0 = time.monotonic()
+            res = asyncio.run(sup._wait({"job_id": "unpersisted-1", "timeout_seconds": 5.0}))
+            elapsed = time.monotonic() - t0
+            assert elapsed < 1.0
+            assert res["state"] == "unknown"
+            assert res["state_persisted"] is False
+            assert res["last_durable_state"] == "queued"
+        finally:
+            sup.close()
+    finally:
+        shutil.rmtree(state_dir, ignore_errors=True)
