@@ -77,13 +77,13 @@ class SupervisorClient:
         workspace: str,
         prompt: str,
         *,
+        idempotency_key: str | None = None,
         timeout: float = 15.0,
     ) -> dict:
-        return self.request(
-            "submit",
-            {"worker": worker, "workspace": workspace, "prompt": prompt},
-            timeout=timeout,
-        )
+        args: dict = {"worker": worker, "workspace": workspace, "prompt": prompt}
+        if idempotency_key is not None:
+            args["idempotency_key"] = idempotency_key
+        return self.request("submit", args, timeout=timeout)
 
     def wait(
         self,
