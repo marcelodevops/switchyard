@@ -137,6 +137,18 @@ def _terminate_group(
     return not _group_exists(pgid)
 
 
+async def _verify_live_identity(ident: identity.ProcessIdentity) -> bool:
+    """Verify live process identity, retrying briefly across execve() /proc races."""
+    for attempt in range(5):
+        if await asyncio.to_thread(ident.verify):
+            return True
+        if not ident.is_running():
+            return False
+        if attempt < 4:
+            await asyncio.sleep(0.02)
+    return False
+
+
 async def _reap(popen: subprocess.Popen) -> None:
     deadline = time.monotonic() + TERMINATION_WAIT
     while time.monotonic() < deadline:
@@ -983,7 +995,7 @@ class Supervisor:
             )
 
         ident = identity.capture(popen.pid, prep["launch_tag"])
-        live_verified = ident is not None and await asyncio.to_thread(ident.verify)
+        live_verified = ident is not None and await _verify_live_identity(ident)
         if not live_verified and popen.poll() is not None:
             # Fast-exiting worker completed after writing a confirmed receipt;
             # use the confirmed receipt's identity so _monitor can finalize exit.
