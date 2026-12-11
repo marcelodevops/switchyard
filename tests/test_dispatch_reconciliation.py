@@ -19,7 +19,7 @@ from switchyard.registry import WorkerRegistry
 def setup(tmp_path):
     root = tmp_path / "pipebridge-task"
     root.mkdir()
-    (root / ".git").write_text("gitdir: synthetic")
+    (root / ".git").mkdir()
     worker = AgyWorker("agy", {"coding"})
     registry = WorkerRegistry()
     registry.register(worker)

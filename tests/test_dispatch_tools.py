@@ -2,6 +2,7 @@
 import asyncio
 import json
 from pathlib import Path
+import shutil
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -17,7 +18,7 @@ from switchyard.registry import WorkerRegistry
 def setup(tmp_path):
     root = tmp_path / "pipebridge-task"
     root.mkdir()
-    (root / ".git").write_text("gitdir: synthetic")
+    (root / ".git").mkdir()
     worker = AgyWorker("agy", {"coding"})
     registry = WorkerRegistry()
     registry.register(worker)
@@ -80,7 +81,7 @@ async def test_unavailable_worker_and_removed_workspace(tmp_path):
     with pytest.raises(ValueError):
         await bridge.submit("agy", "pipebridge", "x")
     worker.available = True
-    (root / ".git").unlink()
+    shutil.rmtree(root / ".git")
     with pytest.raises(ValueError):
         await bridge.submit("agy", "pipebridge", "x")
 

@@ -1,0 +1,403 @@
+"""Integration tests for mixed-backend workspace safety (P2.2b)."""
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+from pathlib import Path
+import shutil
+import signal
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+from unittest.mock import AsyncMock, patch
+
+import pytest
+
+from switchyard.agy_worker import AgyWorker
+from switchyard.dispatch_tools import DispatchBridge, main as dispatch_main
+from switchyard.models import Result
+from switchyard.reconcile_cli import main as reconcile_cli_main
+from switchyard.registry import WorkerRegistry
+from switchyard.supervisor import SupervisorClient, SupervisorConfig, load_config
+from switchyard.supervisor.client import SupervisorUnavailable
+from switchyard.supervisor.protocol import ProtocolError
+from switchyard.workspace_lock import WorkspaceLockError, WorkspaceLockStore
+
+
+def _make_state_dir() -> Path:
+    """Keep Unix domain socket paths short enough for macOS sun_path limits."""
+    path = Path(tempfile.mkdtemp(prefix="sw_mb_", dir="/tmp")).resolve()
+    os.chmod(path, 0o700)
+    return path
+
+
+def _write_worker_script(path: Path, *, gate: Path | None = None, runs: Path | None = None) -> Path:
+    gate_line = f'gate = {repr(str(gate))}\n' if gate is not None else "gate = None\n"
+    runs_line = f'runs = {repr(str(runs))}\n' if runs is not None else "runs = None\n"
+    path.write_text(
+        f"#!{sys.executable}\n"
+        "import json, pathlib, sys, time\n"
+        "_ = sys.stdin.read()\n"
+        f"{gate_line}"
+        f"{runs_line}"
+        "if runs:\n"
+        "    with open(runs, 'a', encoding='utf-8') as f:\n"
+        "        f.write('1\\n')\n"
+        "if gate:\n"
+        "    while not pathlib.Path(gate).exists():\n"
+        "        time.sleep(0.02)\n"
+        "print(json.dumps({'result': 'supervisor-done'}))\n",
+        encoding="utf-8",
+    )
+    os.chmod(path, 0o755)
+    return path
+
+
+def _write_workers_toml(path: Path, script: Path) -> Path:
+    path.write_text(
+        "[[workers]]\n"
+        'name = "fake-agy"\n'
+        'kind = "agy"\n'
+        f'bin_path = "{str(script).replace(chr(92), chr(92) * 2)}"\n'
+        'capabilities = ["code"]\n'
+        "timeout = 10\n",
+        encoding="utf-8",
+    )
+    return path
+
+
+def _write_supervisor_cfg(
+    state_dir: Path,
+    workers_toml: Path,
+    workspaces: dict[str, Path],
+) -> SupervisorConfig:
+    cfg_path = state_dir / "supervisor.toml"
+    ws_lines = "\n".join(f'{k} = "{v}"' for k, v in workspaces.items())
+    cfg_path.write_text(
+        "[supervisor]\n"
+        f'state_dir = "{state_dir}"\n'
+        f'state_db = "{state_dir / "sup.sqlite3"}"\n'
+        f'socket = "{state_dir / "supervisor.sock"}"\n'
+        f'workers_config = "{workers_toml}"\n'
+        "heartbeat_interval = 0.05\n"
+        "max_jobs = 16\n"
+        "\n"
+        "[workspaces]\n"
+        f"{ws_lines}\n",
+        encoding="utf-8",
+    )
+    return load_config(cfg_path)
+
+
+def _start_supervisor(cfg: SupervisorConfig) -> tuple[subprocess.Popen[str], SupervisorClient]:
+    cfg_path = cfg.state_dir / "supervisor.toml"
+    proc = subprocess.Popen(
+        [sys.executable, "-m", "switchyard.supervisor.server", "run", "--config", str(cfg_path)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    client = SupervisorClient(cfg.socket_path, cfg.state_dir)
+    deadline = time.monotonic() + 10.0
+    while time.monotonic() < deadline:
+        if proc.poll() is not None:
+            out, err = proc.communicate(timeout=2)
+            raise RuntimeError(f"supervisor exited early ({proc.returncode}): {out}\n{err}")
+        try:
+            client.ping()
+            return proc, client
+        except SupervisorUnavailable:
+            time.sleep(0.05)
+    proc.kill()
+    raise TimeoutError("supervisor failed to become ready")
+
+
+def _stop_proc(proc: subprocess.Popen[str], client: SupervisorClient | None = None) -> None:
+    if client is not None and proc.poll() is None:
+        try:
+            client.stop()
+        except Exception:
+            pass
+    try:
+        proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait(timeout=5)
+
+
+@pytest.mark.asyncio
+async def test_legacy_dispatch_rejected_when_supervisor_owns_workspace(tmp_path: Path) -> None:
+    """Legacy DispatchBridge with a separate DB cannot dispatch into a supervisor-owned workspace."""
+    state_dir = _make_state_dir()
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    (workspace / ".git").mkdir()
+    symlink_ws = tmp_path / "ws_link"
+    symlink_ws.symlink_to(workspace)
+
+    gate = tmp_path / "gate"
+    script = _write_worker_script(tmp_path / "worker.py", gate=gate)
+    workers_toml = _write_workers_toml(tmp_path / "workers.toml", script)
+    cfg = _write_supervisor_cfg(state_dir, workers_toml, {"w1": workspace})
+    proc, client = _start_supervisor(cfg)
+    legacy_worker = AgyWorker("agy", {"coding"})
+    legacy_worker.execute = AsyncMock(return_value=Result(output="legacy-ok", worker_name="agy"))
+    registry = WorkerRegistry()
+    registry.register(legacy_worker)
+    legacy_db = tmp_path / "legacy.sqlite3"
+    bridge = DispatchBridge(registry, {"w1": symlink_ws}, legacy_db)
+
+    try:
+        sup_job = client.submit("fake-agy", "w1", "sup task")
+        sup_job_id = sup_job["job_id"]
+
+        with pytest.raises(ValueError, match="reserved or quarantined"):
+            await bridge.submit("agy", "w1", "conflicting legacy task")
+        legacy_worker.execute.assert_not_called()
+
+        # Legacy release attempt cannot strip supervisor's ownership.
+        assert WorkspaceLockStore().release(workspace, sup_job_id, state_db=legacy_db) is False
+        owner = WorkspaceLockStore().owner(workspace)
+        assert owner is not None and owner["job_id"] == sup_job_id
+
+        gate.write_text("go", encoding="utf-8")
+        waited = client.wait(sup_job_id, timeout=5.0)
+        assert waited["state"] == "succeeded"
+
+        # Now that supervisor released ownership, legacy dispatch succeeds.
+        leg_job = await bridge.submit("agy", "w1", "after sup release")
+        await bridge.jobs[leg_job["job_id"]].task
+        assert bridge.result(leg_job["job_id"])["state"] == "succeeded"
+    finally:
+        bridge.close()
+        _stop_proc(proc, client)
+        shutil.rmtree(state_dir, ignore_errors=True)
+
+
+@pytest.mark.asyncio
+async def test_supervisor_rejected_when_legacy_owns_workspace(tmp_path: Path) -> None:
+    """Production Supervisor cannot dispatch into a workspace owned by legacy DispatchBridge."""
+    state_dir = _make_state_dir()
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    (workspace / ".git").mkdir()
+
+    sup_runs = tmp_path / "sup_runs.txt"
+    script = _write_worker_script(tmp_path / "worker.py", runs=sup_runs)
+    workers_toml = _write_workers_toml(tmp_path / "workers.toml", script)
+    cfg = _write_supervisor_cfg(state_dir, workers_toml, {"w1": workspace})
+    proc, client = _start_supervisor(cfg)
+
+    started = asyncio.Event()
+    release_legacy = asyncio.Event()
+
+    async def blocking_legacy(_task):
+        started.set()
+        await release_legacy.wait()
+        return Result(output="legacy-done", worker_name="agy")
+
+    legacy_worker = AgyWorker("agy", {"coding"})
+    legacy_worker.execute = AsyncMock(side_effect=blocking_legacy)
+    registry = WorkerRegistry()
+    registry.register(legacy_worker)
+    bridge = DispatchBridge(registry, {"w1": workspace}, tmp_path / "legacy.sqlite3")
+
+    try:
+        leg_job = await bridge.submit("agy", "w1", "legacy holds workspace")
+        await started.wait()
+
+        with pytest.raises(ProtocolError) as exc_info:
+            client.submit("fake-agy", "w1", "conflicting sup task")
+        assert exc_info.value.code == "workspace_busy"
+        assert not sup_runs.exists()
+
+        # Supervisor cannot release legacy ownership.
+        assert WorkspaceLockStore().release(workspace, leg_job["job_id"], state_db=cfg.state_db) is False
+
+        release_legacy.set()
+        await bridge.jobs[leg_job["job_id"]].task
+        assert bridge.result(leg_job["job_id"])["state"] == "succeeded"
+
+        sup_job = client.submit("fake-agy", "w1", "after legacy completes")
+        assert client.wait(sup_job["job_id"], timeout=5.0)["state"] == "succeeded"
+    finally:
+        bridge.close()
+        _stop_proc(proc, client)
+        shutil.rmtree(state_dir, ignore_errors=True)
+
+
+@pytest.mark.asyncio
+async def test_independent_worktrees_execute_concurrently_across_backends(tmp_path: Path) -> None:
+    """Legacy DispatchBridge and production Supervisor can run concurrently on independent git worktrees."""
+    state_dir = _make_state_dir()
+    wt1 = tmp_path / "wt1"
+    wt2 = tmp_path / "wt2"
+    wt1.mkdir()
+    (wt1 / ".git" / "worktrees" / "wt2").mkdir(parents=True)
+    wt2.mkdir()
+    (wt2 / ".git").write_text("gitdir: ../wt1/.git/worktrees/wt2\n", encoding="utf-8")
+
+    gate = tmp_path / "sup_gate"
+    script = _write_worker_script(tmp_path / "worker.py", gate=gate)
+    workers_toml = _write_workers_toml(tmp_path / "workers.toml", script)
+    cfg = _write_supervisor_cfg(state_dir, workers_toml, {"w2": wt2})
+    proc, client = _start_supervisor(cfg)
+
+    legacy_started = asyncio.Event()
+    legacy_release = asyncio.Event()
+
+    async def legacy_exec(_task):
+        legacy_started.set()
+        await legacy_release.wait()
+        return Result(output="wt1-ok", worker_name="agy")
+
+    legacy_worker = AgyWorker("agy", {"coding"})
+    legacy_worker.execute = AsyncMock(side_effect=legacy_exec)
+    registry = WorkerRegistry()
+    registry.register(legacy_worker)
+    bridge = DispatchBridge(registry, {"w1": wt1}, tmp_path / "legacy.sqlite3")
+
+    try:
+        leg_job = await bridge.submit("agy", "w1", "work on wt1")
+        await legacy_started.wait()
+        sup_job = client.submit("fake-agy", "w2", "work on wt2")
+
+        gate.write_text("go", encoding="utf-8")
+        legacy_release.set()
+        await bridge.jobs[leg_job["job_id"]].task
+        assert bridge.result(leg_job["job_id"])["state"] == "succeeded"
+        assert client.wait(sup_job["job_id"], timeout=5.0)["state"] == "succeeded"
+    finally:
+        bridge.close()
+        _stop_proc(proc, client)
+        shutil.rmtree(state_dir, ignore_errors=True)
+
+
+@pytest.mark.asyncio
+async def test_legacy_crash_persists_quarantine_across_restart_until_reconcile(tmp_path: Path) -> None:
+    """A crashed legacy job keeps WorkspaceLockStore quarantine across restarts until operator reconcile."""
+    state_dir = _make_state_dir()
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    (workspace / ".git").mkdir()
+
+    script = _write_worker_script(tmp_path / "worker.py")
+    workers_toml = _write_workers_toml(tmp_path / "workers.toml", script)
+    cfg = _write_supervisor_cfg(state_dir, workers_toml, {"w1": workspace})
+    proc, client = _start_supervisor(cfg)
+    legacy_db = tmp_path / "legacy.sqlite3"
+
+    # Simulate an ungraceful legacy crash after job creation + lock acquisition (before completion).
+    legacy_worker = AgyWorker("agy", {"coding"})
+    legacy_worker.execute = AsyncMock(side_effect=RuntimeError("boom"))
+    registry = WorkerRegistry()
+    registry.register(legacy_worker)
+    bridge1 = DispatchBridge(registry, {"w1": workspace}, legacy_db)
+
+    try:
+        sub = await bridge1.submit("agy", "w1", "crash job")
+        job_id = sub["job_id"]
+        await bridge1.jobs[job_id].task
+        assert bridge1.result(job_id)["state"] == "unknown"
+        bridge1.close()
+
+        # Supervisor cannot dispatch while legacy job is quarantined.
+        with pytest.raises(ProtocolError) as exc_busy:
+            client.submit("fake-agy", "w1", "blocked by quarantine")
+        assert exc_busy.value.code == "workspace_busy"
+
+        # Restart legacy DispatchBridge: quarantine remains enforced.
+        bridge2 = DispatchBridge(registry, {"w1": workspace}, legacy_db)
+        try:
+            assert bridge2.result(job_id)["state"] == "unknown"
+            with pytest.raises(ValueError, match="active dispatch"):
+                await bridge2.submit("agy", "w1", "still quarantined")
+        finally:
+            bridge2.close()
+
+        # Operator reconciles the crashed legacy job via reconcile_cli.
+        rc = reconcile_cli_main(
+            [
+                "--state-db",
+                str(legacy_db),
+                "reconcile",
+                "--job-id",
+                job_id,
+                "--decision",
+                "abandoned",
+                "--evidence",
+                "ps verified no legacy worker process running",
+                "--reason",
+                "migrating workspace to production supervisor",
+                "--confirm-worker-stopped",
+            ]
+        )
+        assert rc == 0
+        assert WorkspaceLockStore().owner(workspace) is None
+
+        # Supervisor can now dispatch into the reconciled workspace.
+        sup_job = client.submit("fake-agy", "w1", "post-reconcile task")
+        assert client.wait(sup_job["job_id"], timeout=5.0)["state"] == "succeeded"
+    finally:
+        _stop_proc(proc, client)
+        shutil.rmtree(state_dir, ignore_errors=True)
+
+
+def test_reject_ambiguous_or_contradictory_backend_settings(tmp_path: Path) -> None:
+    """Contradictory legacy and supervisor CLI flags fail closed at startup."""
+    sock = tmp_path / "sup.sock"
+    state_dir = tmp_path / "sup_state"
+    workers_toml = tmp_path / "workers.toml"
+    workspaces_toml = tmp_path / "workspaces.toml"
+    db = tmp_path / "legacy.sqlite3"
+
+    for argv in (
+        ["--supervisor-socket", str(sock), "--workers", str(workers_toml)],
+        ["--supervisor-socket", str(sock), "--workspaces", str(workspaces_toml)],
+        ["--supervisor-socket", str(sock), "--state-db", str(db)],
+        ["--supervisor-state-dir", str(state_dir), "--workers", str(workers_toml), "--workspaces", str(workspaces_toml)],
+    ):
+        with pytest.raises(SystemExit) as exc_info:
+            dispatch_main(argv)
+        assert exc_info.value.code != 0
+
+
+@pytest.mark.asyncio
+async def test_legacy_fail_closed_on_lock_and_journal_errors(tmp_path: Path) -> None:
+    """Corrupt lock domain or JobStore failure fails closed without leaving stranded locks."""
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    (workspace / ".git").mkdir()
+
+    worker = AgyWorker("agy", {"coding"})
+    worker.execute = AsyncMock(return_value=Result(output="ok", worker_name="agy"))
+    registry = WorkerRegistry()
+    registry.register(worker)
+    bridge = DispatchBridge(registry, {"w1": workspace}, tmp_path / "legacy.sqlite3")
+    try:
+        with patch.object(bridge.store, "create", side_effect=sqlite3.OperationalError("disk full")):
+            with pytest.raises(sqlite3.OperationalError):
+                await bridge.submit("agy", "w1", "journal failure")
+        assert bridge.journal_healthy is False
+        assert WorkspaceLockStore().owner(workspace) is None
+        worker.execute.assert_not_called()
+    finally:
+        bridge.close()
+
+    # Corrupt symlink lock domain fails closed on submit.
+    ws2 = tmp_path / "ws2"
+    ws2.mkdir()
+    (ws2 / ".git").mkdir()
+    sym_target = tmp_path / "outside"
+    sym_target.mkdir()
+    (ws2 / ".git" / "switchyard").symlink_to(sym_target)
+    bridge2 = DispatchBridge(registry, {"w2": ws2}, tmp_path / "legacy2.sqlite3")
+    try:
+        with pytest.raises(ValueError, match="workspace lock error"):
+            await bridge2.submit("agy", "w2", "symlink lock")
+        worker.execute.assert_not_called()
+    finally:
+        bridge2.close()
