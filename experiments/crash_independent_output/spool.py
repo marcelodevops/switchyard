@@ -57,6 +57,79 @@ def validate_job_id(job_id: str) -> str:
     return job_id
 
 
+def _scan_utf8(data: bytes) -> tuple[bytes, int, bytes]:
+    """Split ``data`` into storable bytes, invalid bytes and an incomplete tail.
+
+    Returns ``(valid, invalid_count, carry)`` where:
+
+    * ``valid`` is the concatenation of every well-formed UTF-8 sequence,
+    * ``invalid_count`` is the number of bytes rejected by validation, and
+    * ``carry`` is a prefix of an incomplete but so-far-valid sequence, at most
+      3 bytes (a UTF-8 sequence is at most 4 bytes, so a shorter tail is
+      necessarily incomplete).
+
+    Validation is strict and incremental: overlong forms, surrogates, values
+    above U+10FFFF and orphan continuation bytes are rejected. A rejected
+    sequence only consumes its *maximal subpart* (the lead byte plus any valid
+    continuations already accepted), so a malformed stream cannot be used to
+    grow the carry buffer: the tail returned here is always a bounded partial
+    character, never arbitrary rejected bytes.
+    """
+    out = bytearray()
+    invalid = 0
+    i = 0
+    n = len(data)
+    while i < n:
+        lead = data[i]
+        if lead < 0x80:
+            out.append(lead)
+            i += 1
+            continue
+        if lead < 0xC2 or lead > 0xF4:
+            # 0x80-0xBF orphan continuation, 0xC0/0xC1 overlong lead,
+            # 0xF5-0xFF out of range.
+            invalid += 1
+            i += 1
+            continue
+        if lead < 0xE0:
+            need, lo, hi = 1, 0x80, 0xBF
+        elif lead < 0xF0:
+            need = 2
+            if lead == 0xE0:
+                lo, hi = 0xA0, 0xBF  # rejects overlong 3-byte forms
+            elif lead == 0xED:
+                lo, hi = 0x80, 0x9F  # rejects UTF-16 surrogates
+            else:
+                lo, hi = 0x80, 0xBF
+        else:
+            need = 3
+            if lead == 0xF0:
+                lo, hi = 0x90, 0xBF  # rejects overlong 4-byte forms
+            elif lead == 0xF4:
+                lo, hi = 0x80, 0x8F  # rejects values above U+10FFFF
+            else:
+                lo, hi = 0x80, 0xBF
+        j = i + 1
+        rejected = False
+        for k in range(need):
+            if j >= n:
+                # Incomplete, but every byte seen so far is valid: carry it.
+                return bytes(out), invalid, data[i:]
+            byte = data[j]
+            low, high = (lo, hi) if k == 0 else (0x80, 0xBF)
+            if not low <= byte <= high:
+                invalid += j - i
+                rejected = True
+                break
+            j += 1
+        if rejected:
+            i = j
+            continue
+        out += data[i:j]
+        i = j
+    return bytes(out), invalid, b""
+
+
 def _complete_prefix_len(data: bytes) -> int:
     """Length of the longest prefix that ends on a complete UTF-8 boundary.
 
@@ -250,9 +323,19 @@ class BoundedSpool:
     def append(self, data: bytes | str) -> AppendResult:
         """Append bytes, staying under the cap and on UTF-8 boundaries.
 
+        Malformed input is validated incrementally and never buffered: rejected
+        bytes are counted in ``invalid_utf8_bytes`` and dropped from the stored
+        stream, and the carry buffer only ever holds an incomplete character
+        (at most 3 bytes), so a stream of continuation bytes cannot grow memory.
+
         Once the cap is reached the collector keeps *reading and discarding*
         rather than closing the pipe: the worker must never see EPIPE because
         of storage policy, and must never block on a full pipe.
+
+        Byte accounting is ``received = stored + dropped_bytes +
+        invalid_utf8_bytes + len(carry)``; ``finalize`` moves the remaining
+        carry into ``invalid_utf8_bytes`` so every received byte ends up in
+        exactly one bucket.
         """
         raw = data.encode("utf-8") if isinstance(data, str) else data
         if not isinstance(raw, (bytes, bytearray)):
@@ -263,52 +346,46 @@ class BoundedSpool:
             if meta["finalized"]:
                 raise SpoolValidationError("cannot append to finalized output stream")
             current = self._size()
-            if meta["truncated"]:
-                dropped = meta["dropped_bytes"] + len(raw)
-                self._write_meta(
-                    truncated=True,
-                    dropped_bytes=dropped,
-                    invalid_utf8_bytes=meta["invalid_utf8_bytes"],
-                    finalized=False,
-                )
-                return AppendResult(0, current, True, dropped)
 
-            combined = self._carry + raw
+            valid, invalid, carry = _scan_utf8(self._carry + raw)
+            self._carry = carry
+            invalid_total = meta["invalid_utf8_bytes"] + invalid
+            dropped_total = meta["dropped_bytes"]
+            truncated = meta["truncated"]
+
+            if truncated:
+                # Keep draining and classifying, but store nothing.
+                dropped_total += len(valid)
+                if invalid or dropped_total != meta["dropped_bytes"]:
+                    self._write_meta(
+                        truncated=True,
+                        dropped_bytes=dropped_total,
+                        invalid_utf8_bytes=invalid_total,
+                        finalized=False,
+                    )
+                return AppendResult(0, current, True, dropped_total)
+
             remaining = self.max_bytes - current
-            if remaining <= 0:
+            if len(valid) > remaining:
+                take = _complete_prefix_len(valid[:max(0, remaining)])
+                dropped_total += len(valid) - take
+                truncated = True
+            else:
+                take = len(valid)
+
+            if truncated or invalid:
+                # Persist the accounting *before* the capped chunk, so a crash
+                # between the two writes cannot leave a full-looking log that
+                # claims to be complete.
                 self._write_meta(
-                    truncated=True,
-                    dropped_bytes=meta["dropped_bytes"] + len(combined),
-                    invalid_utf8_bytes=meta["invalid_utf8_bytes"],
+                    truncated=truncated,
+                    dropped_bytes=dropped_total,
+                    invalid_utf8_bytes=invalid_total,
                     finalized=False,
                 )
-                self._carry = b""
-                return AppendResult(0, current, True, meta["dropped_bytes"] + len(combined))
 
-            complete = _complete_prefix_len(combined)
-            if complete > remaining:
-                take = _complete_prefix_len(combined[:remaining])
-                dropped = len(combined) - take
-                # Persist truncation before the capped chunk, so a crash between
-                # the two writes cannot leave a full-looking, truncated-unmarked log.
-                self._write_meta(
-                    truncated=True,
-                    dropped_bytes=meta["dropped_bytes"] + dropped,
-                    invalid_utf8_bytes=meta["invalid_utf8_bytes"],
-                    finalized=False,
-                )
-                written = self._append_bytes(combined[:take])
-                self._carry = b""
-                return AppendResult(
-                    written,
-                    current + written,
-                    True,
-                    meta["dropped_bytes"] + dropped,
-                )
-
-            written = self._append_bytes(combined[:complete])
-            self._carry = combined[complete:]
-            return AppendResult(written, current + written, False, meta["dropped_bytes"])
+            written = self._append_bytes(valid[:take])
+            return AppendResult(written, current + written, truncated, dropped_total)
 
     def finalize(self) -> None:
         """Mark the stream complete. Caller does this only on worker-pipe EOF."""

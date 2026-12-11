@@ -381,3 +381,163 @@ def test_spool_carries_a_split_utf8_character_across_appends(tmp_path: Path) -> 
     assert "\ufffd" not in text.text
     assert meta["finalized"] is True
     assert meta["invalid_utf8_bytes"] == 0
+
+
+def _assert_carry_bounded(spool: BoundedSpool) -> None:
+    # An incomplete UTF-8 sequence is at most 3 bytes long.
+    assert len(spool._carry) <= 3, len(spool._carry)
+
+
+# --- malformed UTF-8 regression coverage ---------------------------------
+
+
+def test_malformed_continuation_chunks_do_not_grow_the_carry(tmp_path: Path) -> None:
+    """Defect reproduction: 4 MiB of continuation bytes used to stay in _carry."""
+    spool = BoundedSpool(tmp_path / "spool", "malformed-job", max_bytes=1000)
+    chunk = b"\x80" * 65_536
+    received = 0
+    for _ in range(64):  # 4 MiB of invalid continuation bytes
+        spool.append(chunk)
+        received += len(chunk)
+        _assert_carry_bounded(spool)
+
+    meta = spool.metadata()
+    assert meta["total_bytes"] == 0
+    assert not spool.log_path().exists(), "invalid bytes must never be stored"
+    assert meta["invalid_utf8_bytes"] == received == 4 * 1024 * 1024
+    assert meta["dropped_bytes"] == 0
+    assert meta["truncated"] is False
+    assert meta["finalized"] is False
+
+
+def test_repeated_malformed_chunks_keep_cap_and_accounting(tmp_path: Path) -> None:
+    """Interleaved invalid bytes must not consume the cap or skew dropped bytes."""
+    spool = BoundedSpool(tmp_path / "spool", "mixed-job", max_bytes=1000)
+    received = 0
+    for _ in range(32):
+        spool.append(b"\x80" * 4096)
+        received += 4096
+        assert spool.metadata()["total_bytes"] == 0
+        _assert_carry_bounded(spool)
+
+    spool.append(b"A" * 900)
+    received += 900
+    spool.append(b"B" * 200 + b"\xff" * 8)
+    received += 208
+    _assert_carry_bounded(spool)
+
+    meta = spool.metadata()
+    assert meta["total_bytes"] == 1000
+    assert meta["truncated"] is True
+    # 4 MiB + 8 rejected bytes are invalid, never dropped-by-cap.
+    assert meta["invalid_utf8_bytes"] == 32 * 4096 + 8
+    assert meta["dropped_bytes"] == 100  # 200 B's minus the 100 bytes over cap
+    assert received == (
+        meta["total_bytes"] + meta["dropped_bytes"] + meta["invalid_utf8_bytes"]
+    )
+
+    spool.finalize()
+    chunk = spool.read(offset=0, limit=4096)
+    assert chunk.text == "A" * 900 + "B" * 100
+    assert chunk.finalized is True
+
+
+def test_invalid_leading_and_continuation_bytes_are_classified(tmp_path: Path) -> None:
+    spool = BoundedSpool(tmp_path / "spool", "invalid-job", max_bytes=64)
+
+    # Orphan continuation byte before ASCII.
+    spool.append(b"\x80leading")
+    assert spool.metadata()["invalid_utf8_bytes"] == 1
+
+    # Overlong leads and an out-of-range lead are each one invalid byte.
+    spool.append(b"\xc0\xc1\xfe")
+    assert spool.metadata()["invalid_utf8_bytes"] == 4
+
+    # Valid lead + one valid continuation, then a bad one: maximal subpart only.
+    spool.append(b"\xe2\x82A")
+    assert spool.metadata()["invalid_utf8_bytes"] == 6
+
+    # Surrogate half: lead rejected as a subpart, continuations as orphans.
+    spool.append(b"\xed\xa0\x80")
+    assert spool.metadata()["invalid_utf8_bytes"] == 9
+    _assert_carry_bounded(spool)
+
+    spool.finalize()
+    chunk = spool.read(offset=0)
+    assert chunk.text == "leadingA"
+    meta = spool.metadata()
+    assert meta["invalid_utf8_bytes"] == 9
+    assert meta["total_bytes"] == len(b"leadingA")
+    assert meta["dropped_bytes"] == 0
+
+
+def test_split_character_survives_invalid_neighbours(tmp_path: Path) -> None:
+    spool = BoundedSpool(tmp_path / "spool", "carry-job", max_bytes=4096)
+    emoji = "\U0001F680".encode("utf-8")
+
+    spool.append(b"\x80\x80" + emoji[:2])
+    _assert_carry_bounded(spool)
+    assert spool.metadata()["total_bytes"] == 0
+
+    spool.append(emoji[2:] + b"\xffok")
+    _assert_carry_bounded(spool)
+    spool.finalize()
+
+    chunk = spool.read(offset=0)
+    assert chunk.text == "\U0001F680ok"
+    assert "\ufffd" not in chunk.text
+    meta = spool.metadata()
+    assert meta["invalid_utf8_bytes"] == 3  # two orphan continuations + 0xFF
+    assert meta["total_bytes"] == len(emoji) + len(b"ok")
+    assert meta["truncated"] is False
+
+
+def test_truncated_carry_is_counted_as_invalid_at_finalize(tmp_path: Path) -> None:
+    spool = BoundedSpool(tmp_path / "spool", "dangling-job", max_bytes=64)
+    spool.append(b"ok\xf0\x9f")
+    _assert_carry_bounded(spool)
+    spool.finalize()
+    meta = spool.metadata()
+    assert meta["total_bytes"] == 2
+    assert meta["invalid_utf8_bytes"] == 2
+    assert meta["dropped_bytes"] == 0
+    assert spool.read(offset=0).text == "ok"
+
+
+def test_collector_drains_malformed_output_past_the_cap(tmp_path: Path) -> None:
+    """A real worker writing 4 MiB of invalid bytes must still be drained."""
+    spool = tmp_path / "spool"
+    ctl = tmp_path / "ctl"
+    ctl.mkdir()
+    worker = _write_worker(
+        tmp_path / "worker_malformed.py",
+        "sys.stdout.buffer.write(b'\\x80' * (8192 * 512))\n"
+        "sys.stdout.buffer.write(b'A' * 2000)\n"
+        "sys.stdout.buffer.flush()\n"
+        "(ctl / 'done').write_text('1')\n",
+    )
+    job_id = "malformed-run"
+    launch = runtime.launch(
+        job_id,
+        [sys.executable, "-P", str(worker), str(ctl)],
+        spool_dir=spool,
+        max_bytes=1000,
+    )
+    try:
+        _wait_for(
+            lambda: runtime.metadata(job_id, spool_dir=spool)["finalized"],
+            message="finalization after malformed worker output",
+        )
+        # The marker only appears if the worker finished 4 MiB of writes: the
+        # collector never stops draining because the bytes are malformed.
+        assert (ctl / "done").exists(), "collector must keep draining malformed bytes"
+        meta = runtime.metadata(job_id, spool_dir=spool)
+        assert meta["total_bytes"] == 1000
+        assert meta["truncated"] is True
+        assert meta["invalid_utf8_bytes"] == 8192 * 512
+        assert meta["dropped_bytes"] == 1000
+        assert (spool / f"{job_id}.log").stat().st_size == 1000
+        assert runtime.read_all(job_id, spool_dir=spool)[0] == "A" * 1000
+    finally:
+        _kill(launch.worker_pid)
+        _kill(launch.collector_pid)
