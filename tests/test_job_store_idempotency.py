@@ -5,6 +5,7 @@ from concurrent.futures import ThreadPoolExecutor
 import os
 from pathlib import Path
 import sqlite3
+import threading
 
 import pytest
 
@@ -295,3 +296,137 @@ def test_legacy_database_migration_compatibility(tmp_path: Path) -> None:
         )
     finally:
         store.close()
+
+
+@pytest.mark.parametrize("should_rollback", [True, False])
+def test_concurrent_readers_isolated_across_commit_and_rollback(
+    tmp_path: Path, should_rollback: bool
+) -> None:
+    """Readers must never observe uncommitted jobs/idempotency records while writer is paused pre-commit."""
+    db_path = tmp_path / "dispatch.sqlite3"
+    ws = tmp_path / "ws"
+    ws.mkdir()
+
+    store = JobStore(db_path)
+    try:
+        writer_paused = threading.Event()
+        allow_finish = threading.Event()
+        reader_started = threading.Event()
+        observed: dict[str, object] = {}
+
+        def _pause_hook() -> int:
+            writer_paused.set()
+            assert allow_finish.wait(timeout=5.0)
+            if should_rollback:
+                raise RuntimeError("injected rollback")
+            return 1
+
+        store.db.create_function("pause_before_commit", 0, _pause_hook)
+        store.db.execute("""
+            CREATE TRIGGER pause_on_idem_insert
+            AFTER INSERT ON idempotency_keys
+            BEGIN
+                SELECT pause_before_commit();
+            END;
+        """)
+
+        writer_exc: list[BaseException] = []
+
+        def _writer() -> None:
+            try:
+                store.create_idempotent(
+                    "job-iso", "agy", "w1", ws, "isolated prompt",
+                    idempotency_key="iso-key",
+                )
+            except BaseException as exc:  # pragma: no cover - asserted below
+                writer_exc.append(exc)
+
+        def _reader() -> None:
+            assert writer_paused.wait(timeout=5.0)
+            reader_started.set()
+            observed["visible"] = store.visible()
+            observed["idem"] = store.idempotency_record("iso-key")
+            observed["history"] = store.history("job-iso")
+            observed["reconciliation"] = store.reconciliation("job-iso")
+
+        wt = threading.Thread(target=_writer)
+        rt = threading.Thread(target=_reader)
+        wt.start()
+        rt.start()
+
+        assert reader_started.wait(timeout=5.0)
+        # Give the reader a brief moment to hit _tx_lock while writer is still paused.
+        assert rt.is_alive()
+
+        allow_finish.set()
+        wt.join(timeout=5.0)
+        rt.join(timeout=5.0)
+        assert not wt.is_alive() and not rt.is_alive()
+
+        if should_rollback:
+            assert len(writer_exc) == 1
+            assert observed["visible"] == []
+            assert observed["idem"] is None
+            assert observed["history"] == []
+            assert observed["reconciliation"] is None
+        else:
+            assert writer_exc == []
+            assert len(observed["visible"]) == 1
+            assert observed["visible"][0]["job_id"] == "job-iso"
+            assert observed["idem"] is not None
+            assert observed["idem"]["job_id"] == "job-iso"
+            assert len(observed["history"]) == 1
+            assert observed["reconciliation"] is None
+    finally:
+        store.close()
+
+
+def test_concurrent_close_waits_for_in_flight_transaction(tmp_path: Path) -> None:
+    """close() must serialize behind in-flight transactions and reject subsequent operations."""
+    db_path = tmp_path / "dispatch.sqlite3"
+    ws = tmp_path / "ws"
+    ws.mkdir()
+
+    store = JobStore(db_path)
+    writer_paused = threading.Event()
+    allow_finish = threading.Event()
+    close_done = threading.Event()
+
+    def _pause_hook() -> int:
+        writer_paused.set()
+        assert allow_finish.wait(timeout=5.0)
+        return 1
+
+    store.db.create_function("pause_before_commit", 0, _pause_hook)
+    store.db.execute("""
+        CREATE TRIGGER pause_on_close_test
+        AFTER INSERT ON idempotency_keys
+        BEGIN
+            SELECT pause_before_commit();
+        END;
+    """)
+
+    wt = threading.Thread(
+        target=lambda: store.create_idempotent(
+            "job-close", "agy", "w1", ws, "close test", idempotency_key="close-key"
+        )
+    )
+    wt.start()
+    assert writer_paused.wait(timeout=5.0)
+
+    ct = threading.Thread(target=lambda: (store.close(), close_done.set()))
+    ct.start()
+    # close() must block while the writer holds _tx_lock.
+    assert not close_done.wait(timeout=0.1)
+
+    allow_finish.set()
+    wt.join(timeout=5.0)
+    ct.join(timeout=5.0)
+    assert close_done.is_set()
+
+    # Double close is safe, and operations after close fail cleanly.
+    store.close()
+    with pytest.raises(sqlite3.ProgrammingError):
+        store.visible()
+    with pytest.raises(sqlite3.ProgrammingError):
+        store.idempotency_record("close-key")
