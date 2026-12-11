@@ -535,6 +535,16 @@ class Supervisor:
                 **extra,
             )
 
+        for ack_row in self.store.acknowledged_jobs():
+            try:
+                self._release_for_job(
+                    ack_row,
+                    audit_evidence="supervisor startup recovery",
+                    audit_reason="resuming interrupted workspace ownership release for acknowledged job",
+                )
+            except (WorkspaceLockError, OSError, sqlite3.Error):
+                pass
+
     def prepare_launch(
         self,
         job_id: str,
@@ -633,14 +643,89 @@ class Supervisor:
                 raise
         self.reservations.setdefault(canonical, set()).add(job_id)
 
-    def _release(self, root: Path, job_id: str) -> None:
+    def _release(
+        self,
+        root: Path,
+        job_id: str,
+        *,
+        expected_lock_domain: str | None = None,
+        workspace_id: str | None = None,
+    ) -> bool:
         canonical = Path(root).expanduser().resolve(strict=False)
         owners = self.reservations.get(canonical)
         if owners is not None:
             owners.discard(job_id)
             if not owners:
                 self.reservations.pop(canonical, None)
-        self.workspace_locks.release(canonical, job_id, state_db=self.config.state_db)
+        return self.workspace_locks.release(
+            canonical,
+            job_id,
+            state_db=self.config.state_db,
+            workspace_id=workspace_id,
+            expected_lock_domain=expected_lock_domain,
+        )
+
+    def _matching_owner(self, row: dict) -> dict | None:
+        job_id = row["job_id"]
+        root = Path(row["root"])
+        expected_domain = row["workspace_lock_domain"] if "workspace_lock_domain" in row else None
+        expected_ws_id = row["workspace_id"] if "workspace_id" in row else None
+        if not (root / ".git").exists() and expected_domain is None:
+            return None
+        owner_rec = self.workspace_locks.owner(
+            root, expected_lock_domain=expected_domain if (root / ".git").exists() else expected_domain
+        )
+        if owner_rec is None:
+            return None
+        resolved_db = str(Path(self.config.state_db).expanduser().resolve(strict=False))
+        owner_ids = list(owner_rec.get("job_ids") or [owner_rec.get("job_id")])
+        if owner_rec.get("state_db") != resolved_db or job_id not in owner_ids:
+            return None
+        if expected_ws_id is not None and owner_rec.get("workspace_id") != expected_ws_id:
+            raise WorkspaceLockError(
+                f"persisted workspace_id {expected_ws_id!r} does not match owner record {owner_rec.get('workspace_id')!r}"
+            )
+        return owner_rec
+
+    def _release_for_job(
+        self,
+        row: dict,
+        *,
+        audit_evidence: str | None = None,
+        audit_reason: str | None = None,
+    ) -> bool:
+        job_id = row["job_id"]
+        owner_rec = self._matching_owner(row)
+        if owner_rec is None:
+            canonical = Path(row["root"]).expanduser().resolve(strict=False)
+            owners = self.reservations.get(canonical)
+            if owners is not None:
+                owners.discard(job_id)
+                if not owners:
+                    self.reservations.pop(canonical, None)
+            return False
+        ws_id = str(owner_rec["workspace_id"])
+        domain = str(owner_rec["lock_domain"])
+        if audit_evidence is not None and audit_reason is not None:
+            existing_audits = self.store.ownership_recoveries(job_id)
+            if not any(
+                a.get("workspace_id") == ws_id and a.get("lock_domain") == domain
+                for a in existing_audits
+            ):
+                self.store.record_ownership_recovery(
+                    job_id,
+                    workspace_id=ws_id,
+                    lock_domain=domain,
+                    prior_state=row["state"],
+                    evidence=audit_evidence,
+                    reason=audit_reason,
+                )
+        return self._release(
+            Path(row["root"]),
+            job_id,
+            expected_lock_domain=domain,
+            workspace_id=ws_id,
+        )
 
     def _holders(self, root: Path, *, expected_lock_domain: str | None = None) -> frozenset[str]:
         canonical = Path(root).expanduser().resolve(strict=False)
@@ -1581,26 +1666,44 @@ class Supervisor:
         if not state_persisted or effective_state not in ("succeeded", "failed", "reconciled"):
             raise ProtocolError("unresolved_job", "cannot acknowledge an active or unresolved job")
         if row["forgotten"]:
+            try:
+                released = self._release_for_job(
+                    row,
+                    audit_evidence="idempotent acknowledgement retry",
+                    audit_reason="resuming interrupted workspace ownership release after durable acknowledgement",
+                )
+            except (OSError, sqlite3.Error) as exc:
+                self.journal_healthy = False
+                raise ProtocolError("journal_unavailable", f"recovery audit write failed: {exc}") from exc
+            except WorkspaceLockError as exc:
+                raise ProtocolError("workspace_unavailable", f"workspace ownership release failed: {exc}") from exc
             return {
                 "job_id": job_id,
                 "acknowledged": True,
                 "already_acknowledged": True,
                 "forgotten": True,
+                "ownership_released": released,
                 "state": effective_state,
-                "acknowledged_at": row["acknowledged_at"] if "acknowledged_at" in row.keys() else None,
+                "acknowledged_at": row["acknowledged_at"] if "acknowledged_at" in row else None,
             }
         try:
             ack = self.store.acknowledge(job_id)
         except (OSError, sqlite3.Error) as exc:
             self.journal_healthy = False
             raise ProtocolError("journal_unavailable", f"journal write failed: {exc}") from exc
-        if not ack["already_acknowledged"]:
-            self._release(Path(row["root"]), job_id)
+        try:
+            released = self._release_for_job(row) if not ack["already_acknowledged"] else False
+        except WorkspaceLockError as exc:
+            raise ProtocolError(
+                "workspace_unavailable",
+                f"workspace ownership release failed after acknowledgement: {exc}",
+            ) from exc
         return {
             "job_id": job_id,
             "acknowledged": True,
             "already_acknowledged": ack["already_acknowledged"],
             "forgotten": True,
+            "ownership_released": released,
             "state": effective_state,
             "acknowledged_at": ack["acknowledged_at"],
         }
@@ -1675,24 +1778,16 @@ class Supervisor:
             invalid_utf8_bytes = 0
             finalized = False
 
-        if forget:
-            if storage_read_failed:
-                raise ProtocolError(
-                    "storage_unavailable",
-                    "cannot forget job when output retrieval failed",
-                )
-            if offset > 0 or has_more:
-                raise ProtocolError(
-                    "incomplete_read",
-                    "cannot forget job through partial or incomplete output retrieval",
-                )
-            try:
-                ack = self.store.acknowledge(job_id)
-            except (OSError, sqlite3.Error) as exc:
-                self.journal_healthy = False
-                raise ProtocolError("journal_unavailable", f"journal write failed: {exc}") from exc
-            if not ack["already_acknowledged"]:
-                self._release(Path(row["root"]), job_id)
+        if forget and storage_read_failed:
+            raise ProtocolError(
+                "storage_unavailable",
+                "cannot forget job when output retrieval failed",
+            )
+        if forget and (offset > 0 or has_more):
+            raise ProtocolError(
+                "incomplete_read",
+                "cannot forget job through partial or incomplete output retrieval",
+            )
 
         verdict, ident = self._launch_evidence(row, live=True)
         if verdict.ok and ident is not None:
@@ -1773,7 +1868,7 @@ class Supervisor:
         except WorkspaceLockError:
             quarantined = True
 
-        return {
+        payload = {
             "job_id": row["job_id"],
             "worker": row["worker"],
             "workspace": row["workspace"],
@@ -1830,6 +1925,24 @@ class Supervisor:
             ),
             "supervisor_generation": self.generation,
         }
+        if forget:
+            try:
+                ack = self.store.acknowledge(job_id)
+            except (OSError, sqlite3.Error) as exc:
+                self.journal_healthy = False
+                raise ProtocolError("journal_unavailable", f"journal write failed: {exc}") from exc
+            try:
+                if not ack["already_acknowledged"]:
+                    self._release_for_job(row)
+            except WorkspaceLockError as exc:
+                raise ProtocolError(
+                    "workspace_unavailable",
+                    f"workspace ownership release failed after acknowledgement: {exc}",
+                ) from exc
+            payload["acknowledged"] = True
+            payload["acknowledged_at"] = ack["acknowledged_at"]
+            payload["quarantined"] = False
+        return payload
 
 
 def cmd_run(config_path: Path) -> int:

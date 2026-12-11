@@ -408,6 +408,13 @@ class JobStore:
             self._require_open()
             return self.db.execute("SELECT * FROM jobs WHERE forgotten=0 ORDER BY created_at").fetchall()
 
+    def acknowledged_jobs(self):
+        with self._tx_lock:
+            self._require_open()
+            return self.db.execute(
+                "SELECT * FROM jobs WHERE forgotten=1 AND state IN ('succeeded', 'failed', 'reconciled') ORDER BY created_at"
+            ).fetchall()
+
     def get(self, job_id: str) -> dict | None:
         with self._tx_lock:
             self._require_open()
