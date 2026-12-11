@@ -32,7 +32,6 @@ def reconcile_job(
     reason: str,
     *,
     confirm_worker_stopped: bool = False,
-    workspace_lock_dir: Path | None = None,
 ) -> dict:
     """Validate operator inputs and atomically reconcile an unresolved job."""
     if type(confirm_worker_stopped) is not bool or not confirm_worker_stopped:
@@ -46,8 +45,40 @@ def reconcile_job(
     if not isinstance(reason, str) or not reason.strip() or len(reason.encode("utf-8")) > MAX_REASON:
         raise ValueError("reason must be nonempty and at most 32768 UTF-8 bytes")
 
+    locks = WorkspaceLockStore()
     store = JobStore(state_db)
     try:
+        existing_row = store.get(job_id)
+        if existing_row is not None and existing_row["state"] == "reconciled":
+            existing_root = Path(existing_row["root"]) if existing_row["root"] else None
+            stranded = locks.find_stranded_owner(
+                job_id=job_id, state_db=state_db, root=existing_root
+            )
+            if stranded is not None:
+                released = locks.release(
+                    existing_root,
+                    job_id,
+                    state_db=state_db,
+                    workspace_id=str(stranded["workspace_id"]),
+                )
+                store.record_ownership_recovery(
+                    job_id,
+                    workspace_id=str(stranded["workspace_id"]),
+                    lock_domain=str(locks.lock_dir),
+                    prior_state="reconciled",
+                    evidence=evidence,
+                    reason=reason,
+                )
+                existing_rec = store.reconciliation(job_id) or {}
+                return {
+                    **existing_rec,
+                    "job_id": job_id,
+                    "state": "reconciled",
+                    "verified": False,
+                    "ownership_released": released,
+                    "already_reconciled": True,
+                }
+
         record = store.reconcile(
             job_id,
             decision,
@@ -57,10 +88,73 @@ def reconcile_job(
         )
         row = store.get(job_id)
         if row is not None and row["root"]:
-            WorkspaceLockStore(workspace_lock_dir).release(
-                Path(row["root"]), job_id, state_db=state_db
+            ws_id = row["workspace_id"] if "workspace_id" in row.keys() else None
+            locks.release(
+                Path(row["root"]),
+                job_id,
+                state_db=state_db,
+                workspace_id=ws_id,
             )
         return {**record, "state": "reconciled", "verified": False}
+    finally:
+        store.close()
+
+
+def recover_workspace_ownership(
+    state_db: Path,
+    job_id: str,
+    evidence: str,
+    reason: str,
+    *,
+    confirm_worker_stopped: bool = False,
+) -> dict:
+    """Auditable operator recovery for stranded cross-supervisor workspace ownership.
+
+    Handles:
+    - Ownership acquired before JobStore creation (job missing from JobStore).
+    - Terminal job committed before ownership release (succeeded/failed).
+    - Reconciliation committed before ownership release (reconciled).
+
+    Rejects active or unresolved jobs; unresolved jobs must go through reconcile_job().
+    """
+    if type(confirm_worker_stopped) is not bool or not confirm_worker_stopped:
+        raise ValueError("explicit operator attestation (--confirm-worker-stopped) is required")
+    if not isinstance(job_id, str) or not job_id.strip():
+        raise ValueError("job_id must be a nonempty string")
+    if not isinstance(evidence, str) or not evidence.strip() or len(evidence.encode("utf-8")) > MAX_EVIDENCE:
+        raise ValueError("evidence must be nonempty and at most 32768 UTF-8 bytes")
+    if not isinstance(reason, str) or not reason.strip() or len(reason.encode("utf-8")) > MAX_REASON:
+        raise ValueError("reason must be nonempty and at most 32768 UTF-8 bytes")
+
+    locks = WorkspaceLockStore()
+    store = JobStore(state_db)
+    try:
+        row = store.get(job_id)
+        prior_state = row["state"] if row is not None else None
+        if prior_state is not None and prior_state not in ("succeeded", "failed", "reconciled"):
+            raise ValueError(
+                f"job in state {prior_state!r} must be reconciled before releasing workspace ownership"
+            )
+        root = Path(row["root"]) if (row is not None and row["root"]) else None
+        stranded = locks.find_stranded_owner(job_id=job_id, state_db=state_db, root=root)
+        if stranded is None:
+            raise ValueError(f"no stranded workspace ownership found for job {job_id!r}")
+        ws_id = str(stranded["workspace_id"])
+        released = locks.release(
+            root,
+            job_id,
+            state_db=state_db,
+            workspace_id=ws_id,
+        )
+        audit = store.record_ownership_recovery(
+            job_id,
+            workspace_id=ws_id,
+            lock_domain=str(locks.lock_dir),
+            prior_state=prior_state,
+            evidence=evidence,
+            reason=reason,
+        )
+        return {**audit, "released": released}
     finally:
         store.close()
 
@@ -85,12 +179,6 @@ def build_parser() -> argparse.ArgumentParser:
         default=DEFAULT_STATE_DB,
         help="Private local SQLite journal path",
     )
-    parser.add_argument(
-        "--workspace-lock-dir",
-        type=Path,
-        default=None,
-        help="Optional cross-supervisor workspace lock directory",
-    )
     sub = parser.add_subparsers(dest="command", required=True)
 
     sub.add_parser("list", help="List visible jobs in the local journal")
@@ -105,6 +193,16 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Explicit operator attestation that the worker and its descendants are no longer executing",
     )
+
+    rel = sub.add_parser("release-workspace", help="Recover and release stranded workspace ownership")
+    rel.add_argument("--job-id", required=True, help="Target job ID")
+    rel.add_argument("--evidence", required=True, help="Documented evidence from process/workspace inspection")
+    rel.add_argument("--reason", required=True, help="Operator reason for releasing stranded ownership")
+    rel.add_argument(
+        "--confirm-worker-stopped",
+        action="store_true",
+        help="Explicit operator attestation that the worker and its descendants are no longer executing",
+    )
     return parser
 
 
@@ -115,6 +213,16 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "list":
             print(json.dumps({"jobs": list_journal_jobs(args.state_db)}, indent=2))
             return 0
+        if args.command == "release-workspace":
+            result = recover_workspace_ownership(
+                args.state_db,
+                args.job_id,
+                args.evidence,
+                args.reason,
+                confirm_worker_stopped=args.confirm_worker_stopped,
+            )
+            print(json.dumps(result, indent=2))
+            return 0
         result = reconcile_job(
             args.state_db,
             args.job_id,
@@ -122,7 +230,6 @@ def main(argv: list[str] | None = None) -> int:
             args.evidence,
             args.reason,
             confirm_worker_stopped=args.confirm_worker_stopped,
-            workspace_lock_dir=args.workspace_lock_dir,
         )
         print(json.dumps(result, indent=2))
         return 0

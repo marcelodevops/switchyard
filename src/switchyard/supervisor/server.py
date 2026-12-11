@@ -277,7 +277,6 @@ class SupervisorConfig:
     socket_path: Path
     workspaces: dict[str, Path]
     workers_config: Path | None = None
-    workspace_lock_dir: Path | None = None
     heartbeat_interval: float = 0.25
     max_jobs: int = 128
     max_output_bytes: int = DEFAULT_MAX_JOB_BYTES
@@ -310,12 +309,8 @@ def load_config(path: Path) -> SupervisorConfig:
         if not isinstance(workers_cfg, str) or not Path(workers_cfg).is_absolute():
             raise ValueError("workers_config must be an absolute path")
         workers_path = Path(workers_cfg)
-    raw_lock_dir = sup.get("workspace_lock_dir")
-    workspace_lock_dir: Path | None = None
-    if raw_lock_dir is not None:
-        if not isinstance(raw_lock_dir, str) or not Path(raw_lock_dir).is_absolute():
-            raise ValueError("workspace_lock_dir must be an absolute path")
-        workspace_lock_dir = Path(raw_lock_dir).resolve(strict=False)
+    if "workspace_lock_dir" in sup:
+        raise ValueError("workspace_lock_dir is not configurable; authoritative lock domain is fixed")
     heartbeat_interval = sup.get("heartbeat_interval", 0.25)
     if type(heartbeat_interval) not in (int, float) or not 0.05 <= heartbeat_interval <= 60:
         raise ValueError("heartbeat_interval must be between 0.05 and 60 seconds")
@@ -351,7 +346,6 @@ def load_config(path: Path) -> SupervisorConfig:
         socket_path=socket_path,
         workspaces=workspaces,
         workers_config=workers_path,
-        workspace_lock_dir=workspace_lock_dir,
         heartbeat_interval=float(heartbeat_interval),
         max_jobs=max_jobs,
         max_output_bytes=max_output_bytes,
@@ -397,7 +391,7 @@ class Supervisor:
             # Reuses JobStore directly: enforces single-owner flock on <state_db>.lock
             # + legacy DB lock probe; Supervisor runs receipt-aware startup recovery.
             self.store = JobStore(config.state_db, recover_on_open=False)
-            self.workspace_locks = WorkspaceLockStore(config.workspace_lock_dir)
+            self.workspace_locks = WorkspaceLockStore()
             self.output_store = OutputStore(
                 self.config.state_dir / "logs",
                 max_job_bytes=config.max_output_bytes,
@@ -493,6 +487,16 @@ class Supervisor:
             state = row["state"]
             if state in ("queued", "running", *UNRESOLVED_STATES):
                 self._reserve(root, job_id, recover=True)
+            elif state in ("succeeded", "failed", "reconciled"):
+                try:
+                    self.workspace_locks.release(
+                        root,
+                        job_id,
+                        state_db=self.config.state_db,
+                        workspace_id=row["workspace_id"] if "workspace_id" in row.keys() else None,
+                    )
+                except WorkspaceLockError:
+                    pass
             if state not in ("queued", "running"):
                 continue
             verdict, ident = self._launch_evidence(row, live=True)
@@ -547,7 +551,7 @@ class Supervisor:
         launch_generation = self.generation
         receipt_path = receipt.path_for(self.config.state_dir, job_id)
         canonical = canonical_workspace_root(root)
-        self.workspace_locks.acquire(
+        owner_rec = self.workspace_locks.acquire(
             canonical,
             job_id,
             state_dir=self.config.state_dir,
@@ -566,6 +570,8 @@ class Supervisor:
                 launch_generation=launch_generation,
                 generation=self.generation,
                 idempotency_key=idempotency_key,
+                workspace_id=owner_rec.workspace_id,
+                workspace_lock_domain=owner_rec.lock_domain,
             )
         except (OSError, sqlite3.Error):
             self.journal_healthy = False
