@@ -377,6 +377,7 @@ class Supervisor:
             self.reservations: dict[Path, set[str]] = {}
             self._monitor_tasks: dict[str, asyncio.Task] = {}
             self._reader_tasks: dict[str, asyncio.Task] = {}
+            self._stdin_tasks: dict[str, asyncio.Task] = {}
             self._output_failures: set[str] = set()
             self.journal_healthy = True
             self.output_healthy = True
@@ -619,9 +620,17 @@ class Supervisor:
                 await self._heartbeat_task
             except (asyncio.CancelledError, Exception):
                 pass
-        for task in (*self._monitor_tasks.values(), *self._reader_tasks.values()):
+        for task in (
+            *self._monitor_tasks.values(),
+            *self._reader_tasks.values(),
+            *self._stdin_tasks.values(),
+        ):
             task.cancel()
-        for task in (*self._monitor_tasks.values(), *self._reader_tasks.values()):
+        for task in (
+            *self._monitor_tasks.values(),
+            *self._reader_tasks.values(),
+            *self._stdin_tasks.values(),
+        ):
             try:
                 await task
             except (asyncio.CancelledError, Exception):
@@ -759,8 +768,15 @@ class Supervisor:
                 return verdict
             await asyncio.sleep(0.005)
 
-    async def _stream_pipe(self, job_id: str, pipe) -> None:
+    async def _stream_pipe(self, job_id: str, pipe) -> bool:
+        """Drain worker stdout/stderr into OutputStore off the event loop.
+
+        Limitation (P1.6c blocking requirement): the supervisor owns the pipe
+        read end, so if the supervisor crashes (e.g. SIGKILL), post-crash
+        worker writes hit EPIPE/SIGPIPE and are uncaptured.
+        """
         fd = pipe.fileno()
+        eof_confirmed = False
         try:
             while True:
                 try:
@@ -768,20 +784,52 @@ class Supervisor:
                 except OSError:
                     break
                 if not chunk:
+                    eof_confirmed = True
                     break
                 if job_id not in self._output_failures:
                     try:
-                        self.record_output(job_id, chunk)
+                        await asyncio.to_thread(self.output_store.append, job_id, chunk)
                     except OutputStorageError:
-                        # record_output already marked failure and transitioned to unknown;
-                        # keep draining the pipe so the worker never blocks.
-                        pass
+                        self.output_healthy = False
+                        self._output_failures.add(job_id)
+                        row = self.store.db.execute(
+                            "SELECT root, state FROM jobs WHERE job_id=?", (job_id,)
+                        ).fetchone()
+                        if row is not None:
+                            self._reserve(Path(row["root"]), job_id)
+                            if row["state"] not in UNRESOLVED_STATES:
+                                try:
+                                    self.store.transition(
+                                        job_id, "unknown", "", False,
+                                        "output storage failed; worker outcome unconfirmed",
+                                    )
+                                except (OSError, sqlite3.Error):
+                                    self.journal_healthy = False
         finally:
             try:
                 pipe.close()
             except OSError:
                 pass
             self._reader_tasks.pop(job_id, None)
+        return eof_confirmed
+
+    async def _deliver_stdin(self, job_id: str, pipe, data: bytes) -> None:
+        def _write() -> None:
+            try:
+                pipe.write(data)
+                pipe.flush()
+            except OSError:
+                pass
+            finally:
+                try:
+                    pipe.close()
+                except OSError:
+                    pass
+
+        try:
+            await asyncio.to_thread(_write)
+        finally:
+            self._stdin_tasks.pop(job_id, None)
 
     async def _abandon_launch(
         self,
@@ -794,7 +842,7 @@ class Supervisor:
         reader_task: asyncio.Task,
     ) -> None:
         ident = identity.capture(popen.pid, tag)
-        if ident is not None and ident.verify():
+        if ident is not None and await asyncio.to_thread(ident.verify):
             gone = await asyncio.to_thread(
                 _terminate_group, popen.pid, verify=ident.verify, reap=popen.poll
             )
@@ -812,33 +860,37 @@ class Supervisor:
             gone = False
 
         if gone:
+            eof_confirmed = False
             try:
-                await asyncio.wait_for(reader_task, timeout=1.0)
+                eof_confirmed = await asyncio.wait_for(asyncio.shield(reader_task), timeout=1.0)
             except (asyncio.TimeoutError, asyncio.CancelledError):
-                pass
-            try:
-                self.output_store.finalize(job_id)
-            except OutputStorageError:
-                self.output_healthy = False
-                self._output_failures.add(job_id)
+                eof_confirmed = False
+            if eof_confirmed:
+                try:
+                    await asyncio.to_thread(self.output_store.finalize, job_id)
+                except OutputStorageError:
+                    self.output_healthy = False
+                    self._output_failures.add(job_id)
 
         reason = (
             f"launch receipt rejected ({verdict.state}): {verdict.detail};"
             f" {status}; launch not adopted, not replayed, workspace quarantined"
         )
-        try:
-            self.store.transition(
-                job_id,
-                "unknown",
-                "",
-                False,
-                reason,
-                exit_code=popen.poll(),
-                receipt_state=verdict.state,
-                receipt=verdict.receipt.to_json() if verdict.receipt else None,
-            )
-        except (OSError, sqlite3.Error):
-            self.journal_healthy = False
+        current = self.store.db.execute("SELECT state FROM jobs WHERE job_id=?", (job_id,)).fetchone()
+        if current is None or current["state"] not in UNRESOLVED_STATES:
+            try:
+                self.store.transition(
+                    job_id,
+                    "unknown",
+                    "",
+                    False,
+                    reason,
+                    exit_code=popen.poll(),
+                    receipt_state=verdict.state,
+                    receipt=verdict.receipt.to_json() if verdict.receipt else None,
+                )
+            except (OSError, sqlite3.Error):
+                self.journal_healthy = False
         raise ProtocolError("launch_unverified", reason)
 
     async def _submit(self, args: dict) -> dict:
@@ -907,16 +959,9 @@ class Supervisor:
             raise ProtocolError("spawn_failed", f"worker could not be started: {exc}") from exc
 
         if stdin_bytes is not None and popen.stdin is not None:
-            try:
-                popen.stdin.write(stdin_bytes)
-                popen.stdin.flush()
-            except OSError:
-                pass
-            finally:
-                try:
-                    popen.stdin.close()
-                except OSError:
-                    pass
+            self._stdin_tasks[job_id] = asyncio.create_task(
+                self._deliver_stdin(job_id, popen.stdin, stdin_bytes)
+            )
 
         reader_task = asyncio.create_task(self._stream_pipe(job_id, popen.stdout))
         self._reader_tasks[job_id] = reader_task
@@ -938,31 +983,55 @@ class Supervisor:
             )
 
         ident = identity.capture(popen.pid, prep["launch_tag"])
-        if ident is None or not receipt.matches(
-            verdict, pid=ident.pid, start_token=ident.start_token, tag=ident.tag
-        ):
+        live_verified = ident is not None and await asyncio.to_thread(ident.verify)
+        if not live_verified and popen.poll() is not None:
+            # Fast-exiting worker completed after writing a confirmed receipt;
+            # use the confirmed receipt's identity so _monitor can finalize exit.
+            if ident is None and verdict.receipt is not None and verdict.receipt.pid == popen.pid:
+                ident = identity.ProcessIdentity(
+                    verdict.receipt.pid, verdict.receipt.start_token, verdict.receipt.tag
+                )
+            live_verified = ident is not None
+        corroborated = (
+            live_verified
+            and ident is not None
+            and receipt.matches(
+                verdict, pid=ident.pid, start_token=ident.start_token, tag=ident.tag
+            )
+        )
+        if not corroborated:
             detail = (
-                "missing launch tag or start token"
-                if ident is None
+                "missing or unverified launch tag/start token"
+                if not live_verified
                 else "the running process is not the process the receipt recorded"
             )
-            try:
-                self.store.transition(
-                    job_id,
-                    "unknown",
-                    "",
-                    False,
-                    f"worker identity incomplete ({detail}); termination unverified,"
-                    " launch not adopted and not replayed",
-                    receipt_state=(receipt.OK if ident is None else receipt.MISMATCHED),
-                    receipt=verdict.receipt.to_json() if verdict.receipt else None,
-                )
-            except (OSError, sqlite3.Error):
-                self.journal_healthy = False
+            current = self.store.db.execute("SELECT state FROM jobs WHERE job_id=?", (job_id,)).fetchone()
+            if current is None or current["state"] not in UNRESOLVED_STATES:
+                try:
+                    self.store.transition(
+                        job_id,
+                        "unknown",
+                        "",
+                        False,
+                        f"worker identity incomplete ({detail}); termination unverified,"
+                        " launch not adopted and not replayed",
+                        receipt_state=(receipt.OK if ident is None else receipt.MISMATCHED),
+                        receipt=verdict.receipt.to_json() if verdict.receipt else None,
+                    )
+                except (OSError, sqlite3.Error):
+                    self.journal_healthy = False
             raise ProtocolError(
                 "identity_unverified",
                 f"worker {job_id} could not be identified; termination unverified"
                 " and its launch state is unknown (workspace quarantined)",
+            )
+
+        current = self.store.db.execute("SELECT state FROM jobs WHERE job_id=?", (job_id,)).fetchone()
+        if job_id in self._output_failures or (current is not None and current["state"] in UNRESOLVED_STATES):
+            raise ProtocolError(
+                "storage_unavailable",
+                f"worker {job_id} experienced output or state degradation during launch;"
+                " remaining in unresolved quarantined state",
             )
 
         try:
@@ -1032,29 +1101,53 @@ class Supervisor:
                     self.journal_healthy = False
                 return
 
+            eof_confirmed = False
             try:
-                await asyncio.wait_for(reader_task, timeout=2.0)
+                eof_confirmed = await asyncio.wait_for(asyncio.shield(reader_task), timeout=2.0)
             except asyncio.TimeoutError:
-                pass
+                eof_confirmed = False
+
+            if not eof_confirmed or _group_exists(popen.pid):
+                current = self.store.db.execute("SELECT state FROM jobs WHERE job_id=?", (job_id,)).fetchone()
+                if current is None or current["state"] not in UNRESOLVED_STATES:
+                    try:
+                        self.store.transition(
+                            job_id,
+                            "unknown",
+                            "",
+                            False,
+                            "worker exited while stdout/stderr pipe remained open (EOF unconfirmed);"
+                            " output not finalized and workspace quarantined",
+                            exit_code=exit_code,
+                        )
+                    except (OSError, sqlite3.Error):
+                        self.journal_healthy = False
+                return
 
             try:
-                self.output_store.finalize(job_id)
+                await asyncio.to_thread(self.output_store.finalize, job_id)
             except OutputStorageError:
                 self.output_healthy = False
                 self._output_failures.add(job_id)
 
             if job_id in self._output_failures:
-                try:
-                    self.store.transition(
-                        job_id,
-                        "unknown",
-                        "",
-                        False,
-                        "output storage failed; worker outcome unconfirmed",
-                        exit_code=exit_code,
-                    )
-                except (OSError, sqlite3.Error):
-                    self.journal_healthy = False
+                current = self.store.db.execute("SELECT state FROM jobs WHERE job_id=?", (job_id,)).fetchone()
+                if current is None or current["state"] not in UNRESOLVED_STATES:
+                    try:
+                        self.store.transition(
+                            job_id,
+                            "unknown",
+                            "",
+                            False,
+                            "output storage failed; worker outcome unconfirmed",
+                            exit_code=exit_code,
+                        )
+                    except (OSError, sqlite3.Error):
+                        self.journal_healthy = False
+                return
+
+            current = self.store.db.execute("SELECT state FROM jobs WHERE job_id=?", (job_id,)).fetchone()
+            if current is not None and current["state"] in UNRESOLVED_STATES:
                 return
 
             state = "succeeded" if exit_code == 0 else "failed"
@@ -1063,11 +1156,24 @@ class Supervisor:
                 " output is an unverified worker report"
             )
             truncated = False
-            if self.output_store.exists(job_id):
+            try:
+                meta = await asyncio.to_thread(self.output_store.metadata, job_id)
+                truncated = bool(meta["truncated"])
+            except OutputStorageError:
+                self.output_healthy = False
+                self._output_failures.add(job_id)
                 try:
-                    truncated = self.output_store.read(job_id, offset=0, limit=1).truncated
-                except OutputStorageError:
-                    truncated = False
+                    self.store.transition(
+                        job_id,
+                        "unknown",
+                        "",
+                        False,
+                        "output metadata check failed; worker outcome unconfirmed",
+                        exit_code=exit_code,
+                    )
+                except (OSError, sqlite3.Error):
+                    self.journal_healthy = False
+                return
             try:
                 self.store.transition(
                     job_id,
@@ -1236,6 +1342,7 @@ class Supervisor:
             "state_persisted": True,
             "journal_healthy": self.journal_healthy,
             "output_healthy": self.output_healthy,
+            "degraded": (not self.journal_healthy) or (not self.output_healthy) or (job_id in self._output_failures),
             "supervisor_generation": self.generation,
         }
 
