@@ -5,7 +5,7 @@ import json
 
 PROTOCOL_VERSION = 1
 MAX_REQUEST_BYTES = 128 * 1024
-OPERATIONS = frozenset({"ping", "targets", "list", "result", "stop"})
+OPERATIONS = frozenset({"ping", "targets", "list", "result", "submit", "wait", "stop"})
 
 
 class ProtocolError(RuntimeError):
@@ -49,10 +49,12 @@ def encode_error(code: str, message: str) -> bytes:
     return (json.dumps({"ok": False, "error": {"code": code, "message": message}}) + "\n").encode("utf-8")
 
 
-def require_str(args: dict, key: str) -> str:
+def require_str(args: dict, key: str, *, max_bytes: int | None = None) -> str:
     value = args.get(key)
-    if not isinstance(value, str) or not value:
+    if not isinstance(value, str) or not value.strip():
         raise ProtocolError("bad_request", f"{key} must be a non-empty string")
+    if max_bytes is not None and len(value.encode("utf-8")) > max_bytes:
+        raise ProtocolError("bad_request", f"{key} exceeds {max_bytes} UTF-8 bytes")
     return value
 
 
@@ -91,3 +93,22 @@ def require_optional_int(
     if key not in args or args[key] is None:
         return None
     return require_int(args, key, min_value=min_value, max_value=max_value)
+
+
+def require_float(
+    args: dict,
+    key: str,
+    *,
+    default: float | None = None,
+    min_value: float | None = None,
+    max_value: float | None = None,
+) -> float:
+    value = default if key not in args else args[key]
+    if type(value) not in (int, float):
+        raise ProtocolError("bad_request", f"{key} must be a number")
+    result = float(value)
+    if min_value is not None and result < min_value:
+        raise ProtocolError("bad_request", f"{key} must be >= {min_value}")
+    if max_value is not None and result > max_value:
+        raise ProtocolError("bad_request", f"{key} must be <= {max_value}")
+    return result
