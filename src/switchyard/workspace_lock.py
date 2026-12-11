@@ -49,6 +49,9 @@ class WorkspaceBusyError(RuntimeError):
 class WorkspaceOwner:
     workspace_id: str
     workspace_root: str
+    device: int
+    inode: int
+    lock_domain: str
     job_id: str
     state_dir: str
     state_db: str
@@ -58,9 +61,12 @@ class WorkspaceOwner:
 
     def to_dict(self) -> dict:
         return {
-            "version": 1,
+            "version": 2,
             "workspace_id": self.workspace_id,
             "workspace_root": self.workspace_root,
+            "device": self.device,
+            "inode": self.inode,
+            "lock_domain": self.lock_domain,
             "job_id": self.job_id,
             "state_dir": self.state_dir,
             "state_db": self.state_db,
@@ -92,8 +98,26 @@ def canonical_workspace_root(path: Path) -> Path:
     return resolved
 
 
+def workspace_identity(canonical_root: Path) -> tuple[str, int, int]:
+    """Return ``(workspace_id, st_dev, st_ino)`` for an existing directory.
+
+    Using ``(st_dev, st_ino)`` ensures identical filesystem directories on
+    case-insensitive filesystems (e.g. APFS/HFS+ on macOS) as well as symlinks
+    and aliases map to the exact same lock identity.
+    """
+    try:
+        st = os.stat(canonical_root)
+    except OSError as exc:
+        raise WorkspaceLockError(f"workspace cannot be statted: {exc}") from exc
+    if not stat.S_ISDIR(st.st_mode):
+        raise WorkspaceLockError(f"workspace {canonical_root} is not a directory")
+    key = f"dev:{st.st_dev}:ino:{st.st_ino}".encode("utf-8")
+    return hashlib.sha256(key).hexdigest(), int(st.st_dev), int(st.st_ino)
+
+
 def workspace_id_for(canonical_root: Path) -> str:
-    return hashlib.sha256(str(canonical_root).encode("utf-8")).hexdigest()
+    ws_id, _dev, _ino = workspace_identity(canonical_root)
+    return ws_id
 
 
 def _fsync_dir(path: Path) -> None:
@@ -225,11 +249,52 @@ class WorkspaceLockStore:
         """Return the durable owner record for ``root``, or None if unowned."""
         try:
             canonical = Path(root).expanduser().resolve(strict=False)
+            ws_id = workspace_id_for(canonical)
+        except WorkspaceLockError:
+            return self._find_owner_by_root(root)
         except OSError as exc:
             raise WorkspaceLockError(f"workspace path cannot be resolved: {exc}") from exc
-        ws_id = workspace_id_for(canonical)
         with self._mutex(ws_id):
             return self._read_owner_unlocked(ws_id)
+
+    def _find_owner_by_root(self, root: Path) -> dict | None:
+        try:
+            target = str(Path(root).expanduser().resolve(strict=False))
+        except OSError:
+            return None
+        for entry in sorted(self.lock_dir.glob("*.owner.json")):
+            ws_id = entry.name[:-len(".owner.json")]
+            with self._mutex(ws_id):
+                rec = self._read_owner_unlocked(ws_id)
+                if rec is not None and rec.get("workspace_root") == target:
+                    return rec
+        return None
+
+    def find_stranded_owner(
+        self,
+        *,
+        job_id: str,
+        state_db: Path,
+        root: Path | None = None,
+    ) -> dict | None:
+        """Locate a durable owner record matching ``(job_id, state_db)``."""
+        resolved_db = str(Path(state_db).expanduser().resolve(strict=False))
+        if root is not None:
+            rec = self.owner(root)
+            if rec is not None:
+                ids = list(rec.get("job_ids") or [rec.get("job_id")])
+                if rec.get("state_db") == resolved_db and job_id in ids:
+                    return rec
+        for entry in sorted(self.lock_dir.glob("*.owner.json")):
+            ws_id = entry.name[:-len(".owner.json")]
+            with self._mutex(ws_id):
+                rec = self._read_owner_unlocked(ws_id)
+                if rec is None:
+                    continue
+                ids = list(rec.get("job_ids") or [rec.get("job_id")])
+                if rec.get("state_db") == resolved_db and job_id in ids:
+                    return rec
+        return None
 
     def acquire(
         self,
@@ -244,10 +309,11 @@ class WorkspaceLockStore:
     ) -> WorkspaceOwner:
         """Atomically claim durable ownership of ``root`` for ``job_id``."""
         canonical = canonical_workspace_root(root)
-        ws_id = workspace_id_for(canonical)
+        ws_id, dev, ino = workspace_identity(canonical)
         pid = os.getpid() if supervisor_pid is None else supervisor_pid
         resolved_state_dir = str(Path(state_dir).expanduser().resolve(strict=False))
         resolved_state_db = str(Path(state_db).expanduser().resolve(strict=False))
+        lock_domain = str(self.lock_dir)
         with self._mutex(ws_id):
             existing = self._read_owner_unlocked(ws_id)
             if existing is not None:
@@ -275,6 +341,9 @@ class WorkspaceLockStore:
                     return WorkspaceOwner(
                         workspace_id=ws_id,
                         workspace_root=str(canonical),
+                        device=dev,
+                        inode=ino,
+                        lock_domain=lock_domain,
                         job_id=job_id,
                         state_dir=resolved_state_dir,
                         state_db=resolved_state_db,
@@ -292,6 +361,9 @@ class WorkspaceLockStore:
             record = WorkspaceOwner(
                 workspace_id=ws_id,
                 workspace_root=str(canonical),
+                device=dev,
+                inode=ino,
+                lock_domain=lock_domain,
                 job_id=job_id,
                 state_dir=resolved_state_dir,
                 state_db=resolved_state_db,
@@ -304,17 +376,27 @@ class WorkspaceLockStore:
 
     def release(
         self,
-        root: Path,
+        root: Path | None,
         job_id: str,
         *,
         state_db: Path | None = None,
+        workspace_id: str | None = None,
     ) -> bool:
-        """Release durable ownership of ``root`` if owned by ``job_id``."""
-        try:
-            canonical = Path(root).expanduser().resolve(strict=False)
-        except OSError as exc:
-            raise WorkspaceLockError(f"workspace path cannot be resolved for release: {exc}") from exc
-        ws_id = workspace_id_for(canonical)
+        """Release durable ownership of ``root`` (or ``workspace_id``) if owned by ``job_id``."""
+        ws_id = workspace_id
+        if ws_id is None:
+            if root is None:
+                raise WorkspaceLockError("root or workspace_id is required for release")
+            try:
+                canonical = Path(root).expanduser().resolve(strict=False)
+                ws_id = workspace_id_for(canonical)
+            except WorkspaceLockError:
+                rec = self._find_owner_by_root(root)
+                if rec is None:
+                    return False
+                ws_id = str(rec["workspace_id"])
+            except OSError as exc:
+                raise WorkspaceLockError(f"workspace path cannot be resolved for release: {exc}") from exc
         resolved_db = (
             str(Path(state_db).expanduser().resolve(strict=False))
             if state_db is not None
@@ -324,6 +406,11 @@ class WorkspaceLockStore:
             existing = self._read_owner_unlocked(ws_id)
             if existing is None:
                 return False
+            existing_domain = existing.get("lock_domain")
+            if existing_domain is not None and existing_domain != str(self.lock_dir):
+                raise WorkspaceLockError(
+                    f"ownership record lock_domain {existing_domain!r} does not match {str(self.lock_dir)!r}"
+                )
             existing_ids = [jid for jid in (existing.get("job_ids") or [existing.get("job_id")]) if isinstance(jid, str)]
             if job_id not in existing_ids:
                 return False
