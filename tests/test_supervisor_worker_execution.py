@@ -671,3 +671,69 @@ def test_supervisor_crash_closes_stdout_pipe_and_exposes_uncaptured_output_limit
             _stop_proc(proc2, client2)
     finally:
         shutil.rmtree(state_dir, ignore_errors=True)
+
+
+def test_combined_output_and_journal_failure_reports_effective_unknown_across_read_paths(tmp_path: Path) -> None:
+    """Combined OutputStorageError + SQLite failure must report state=unknown, state_persisted=False, last_durable_state=queued."""
+    import asyncio
+
+    state_dir = _make_state_dir()
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    (workspace / ".git").mkdir()
+    worker_bin = _make_worker_script(
+        tmp_path / "worker_combo.py",
+        "import sys, time\n"
+        "sys.stdout.write('combo output\\n')\n"
+        "sys.stdout.flush()\n"
+        "time.sleep(2.0)\n",
+    )
+    workers_cfg = _write_workers_toml(tmp_path / "workers.toml", worker_bin)
+    cfg_path = _write_supervisor_toml(state_dir, workspace, workers_cfg)
+
+    try:
+        sup = Supervisor(load_config(cfg_path))
+        try:
+            async def _run_case() -> str:
+                orig_await = sup._await_receipt
+
+                async def _delayed_await(*args, **kwargs):
+                    deadline = time.monotonic() + 2.0
+                    while not sup._output_failures and time.monotonic() < deadline:
+                        await asyncio.sleep(0.02)
+                    return await orig_await(*args, **kwargs)
+
+                with (
+                    patch.object(sup.output_store, "append", side_effect=OutputStorageError("disk full")),
+                    patch.object(sup.store, "transition", side_effect=sqlite3.OperationalError("journal io error")),
+                    patch.object(sup, "_await_receipt", side_effect=_delayed_await),
+                ):
+                    with pytest.raises(ProtocolError) as exc_info:
+                        await sup._submit({"worker": "fake-agy", "workspace": "w1", "prompt": "hi"})
+                    assert exc_info.value.code == "journal_unavailable"
+
+                rows = sup.store.visible()
+                assert len(rows) == 1
+                job_id = rows[0]["job_id"]
+
+                res = sup._result({"job_id": job_id})
+                listed = sup._list()
+                waited = await sup._wait({"job_id": job_id, "timeout_seconds": 0.05})
+
+                for view in (res, waited, listed["jobs"][0]):
+                    assert view["state"] == "unknown"
+                    assert view["state_persisted"] is False
+                    assert view["last_durable_state"] == "queued"
+                    assert view["quarantined"] is True
+
+                assert res["journal_healthy"] is False
+                assert res["output_healthy"] is False
+                assert res["degraded"] is True
+                assert listed["journal_healthy"] is False
+                return job_id
+
+            asyncio.run(_run_case())
+        finally:
+            sup.close()
+    finally:
+        shutil.rmtree(state_dir, ignore_errors=True)
