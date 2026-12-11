@@ -1074,6 +1074,74 @@ class Supervisor:
             )
         collector_pid, collector_start = ready
 
+        async def _refuse_before_spawn(code: str, message: str) -> None:
+            try:
+                os.close(write_fd)
+            except OSError:
+                pass
+            deadline = time.monotonic() + 2.0
+            while collector_proc.poll() is None and time.monotonic() < deadline:
+                await asyncio.sleep(0.02)
+            if collector_proc.poll() is None:
+                try:
+                    collector_proc.terminate()
+                except OSError:
+                    pass
+            await _reap(collector_proc)
+            raise ProtocolError(code, message)
+
+        if (not self.journal_healthy) or (job_id in self.unpersisted_jobs):
+            self.unpersisted_jobs.add(job_id)
+            await _refuse_before_spawn(
+                "journal_unavailable",
+                f"journal became unhealthy during collector readiness; worker {job_id}"
+                " not launched (workspace quarantined)",
+            )
+
+        try:
+            current = self.store.get(job_id)
+            holders = self._holders(root)
+        except (OSError, sqlite3.Error) as exc:
+            self.journal_healthy = False
+            self.unpersisted_jobs.add(job_id)
+            await _refuse_before_spawn(
+                "journal_unavailable",
+                f"journal read failed before worker spawn: {exc}",
+            )
+
+        if current is None:
+            self.journal_healthy = False
+            self.unpersisted_jobs.add(job_id)
+            await _refuse_before_spawn(
+                "journal_unavailable",
+                f"job {job_id} missing from journal before worker spawn (workspace quarantined)",
+            )
+
+        effective_state, state_persisted, _ = self._effective_job_state(current)
+        if not state_persisted or effective_state != "queued" or job_id not in holders:
+            self.unpersisted_jobs.add(job_id)
+            await _refuse_before_spawn(
+                "journal_unavailable" if not state_persisted else "unresolved_job",
+                f"job {job_id} is not eligible for launch (state={effective_state},"
+                f" quarantined={job_id in holders}); worker not launched",
+            )
+
+        if not self._persist_transition(
+            job_id,
+            "queued",
+            "",
+            False,
+            "output collector ready and identity corroborated",
+            collector_pid=collector_pid,
+            collector_start=collector_start,
+            collector_state="ready",
+        ):
+            await _refuse_before_spawn(
+                "journal_unavailable",
+                f"failed to persist collector identity for {job_id}; worker not launched"
+                " (workspace quarantined)",
+            )
+
         try:
             popen = subprocess.Popen(
                 [*receipt.launcher_argv(), *cmd],
