@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import shutil
 import signal
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -536,5 +537,124 @@ def test_collector_death_while_worker_active_is_detected_and_quarantined(tmp_pat
             assert replay["replayed"] is True
         finally:
             _stop_proc(proc, client)
+    finally:
+        shutil.rmtree(state_dir, ignore_errors=True)
+
+
+def test_journal_unhealthy_during_collector_readiness_never_spawns_worker(tmp_path: Path) -> None:
+    """If journal_healthy becomes False during _await_collector_ready(), worker is never spawned."""
+    state_dir = _make_state_dir()
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    (workspace / ".git").mkdir()
+    worker_ran = tmp_path / "worker_should_not_spawn.txt"
+    worker_bin = _make_worker_script(
+        tmp_path / "worker_never_spawn.py",
+        f"import pathlib\npathlib.Path({str(worker_ran)!r}).write_text('spawned')\n",
+    )
+    workers_cfg = _write_workers_toml(tmp_path / "workers.toml", worker_bin)
+    cfg_path = _write_supervisor_toml(state_dir, workspace, workers_cfg)
+
+    try:
+        sup = Supervisor(load_config(cfg_path))
+        try:
+            fixed_id = "66666666666666666666666666666666"
+            orig_await_ready = sup._await_collector_ready
+            orig_popen = subprocess.Popen
+            popen_cmds: list[list[str]] = []
+
+            async def _unhealthy_during_ready(*args, **kwargs):
+                res = await orig_await_ready(*args, **kwargs)
+                sup.journal_healthy = False
+                return res
+
+            def _tracking_popen(cmd, *args, **kwargs):
+                popen_cmds.append(list(cmd))
+                return orig_popen(cmd, *args, **kwargs)
+
+            async def _run_case() -> dict:
+                with (
+                    patch("switchyard.supervisor.server.uuid.uuid4", return_value=uuid.UUID(hex=fixed_id)),
+                    patch.object(sup, "_await_collector_ready", side_effect=_unhealthy_during_ready),
+                    patch("switchyard.supervisor.server.subprocess.Popen", side_effect=_tracking_popen),
+                ):
+                    with pytest.raises(ProtocolError) as exc_info:
+                        await sup._submit({"worker": "fake-agy", "workspace": "w1", "prompt": "hi"})
+                    assert exc_info.value.code == "journal_unavailable"
+                return sup._result({"job_id": fixed_id})
+
+            res = asyncio.run(_run_case())
+            # Only the collector Popen ran (plus optional ps for identity); worker launcher was never spawned.
+            non_ps_cmds = [cmd for cmd in popen_cmds if cmd and cmd[0] != "ps"]
+            assert len(non_ps_cmds) == 1
+            assert "switchyard.supervisor.collector" in non_ps_cmds[0]
+            assert not any("launch.py" in part or str(worker_bin) in part for cmd in popen_cmds for part in cmd)
+            assert not worker_ran.exists()
+            assert res["state"] == "unknown"
+            assert res["state_persisted"] is False
+            assert res["quarantined"] is True
+            assert res["journal_healthy"] is False
+            # Collector closed out cleanly on write_fd EOF and preserved diagnostic evidence.
+            c_rec = collector.read_collector_record(sup.output_store.output_dir, fixed_id)
+            assert c_rec is not None
+            assert c_rec["status"] == "exited_ok"
+            assert res["finalized"] is True
+        finally:
+            sup.close()
+    finally:
+        shutil.rmtree(state_dir, ignore_errors=True)
+
+
+def test_collector_identity_persistence_failure_never_spawns_worker(tmp_path: Path) -> None:
+    """If persisting collector identity fails before spawn, worker is never launched and pipe closes safely."""
+    state_dir = _make_state_dir()
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    (workspace / ".git").mkdir()
+    worker_ran = tmp_path / "worker_should_not_spawn_persist.txt"
+    worker_bin = _make_worker_script(
+        tmp_path / "worker_never_spawn_persist.py",
+        f"import pathlib\npathlib.Path({str(worker_ran)!r}).write_text('spawned')\n",
+    )
+    workers_cfg = _write_workers_toml(tmp_path / "workers.toml", worker_bin)
+    cfg_path = _write_supervisor_toml(state_dir, workspace, workers_cfg)
+
+    try:
+        sup = Supervisor(load_config(cfg_path))
+        try:
+            fixed_id = "77777777777777777777777777777777"
+            orig_popen = subprocess.Popen
+            popen_cmds: list[list[str]] = []
+
+            def _tracking_popen(cmd, *args, **kwargs):
+                popen_cmds.append(list(cmd))
+                return orig_popen(cmd, *args, **kwargs)
+
+            async def _run_case() -> dict:
+                with (
+                    patch("switchyard.supervisor.server.uuid.uuid4", return_value=uuid.UUID(hex=fixed_id)),
+                    patch.object(sup.store, "transition", side_effect=sqlite3.OperationalError("persist failed")),
+                    patch("switchyard.supervisor.server.subprocess.Popen", side_effect=_tracking_popen),
+                ):
+                    with pytest.raises(ProtocolError) as exc_info:
+                        await sup._submit({"worker": "fake-agy", "workspace": "w1", "prompt": "hi"})
+                    assert exc_info.value.code == "journal_unavailable"
+                return sup._result({"job_id": fixed_id})
+
+            res = asyncio.run(_run_case())
+            non_ps_cmds = [cmd for cmd in popen_cmds if cmd and cmd[0] != "ps"]
+            assert len(non_ps_cmds) == 1
+            assert "switchyard.supervisor.collector" in non_ps_cmds[0]
+            assert not any("launch.py" in part or str(worker_bin) in part for cmd in popen_cmds for part in cmd)
+            assert not worker_ran.exists()
+            assert res["state"] == "unknown"
+            assert res["state_persisted"] is False
+            assert res["quarantined"] is True
+            assert res["journal_healthy"] is False
+            c_rec = collector.read_collector_record(sup.output_store.output_dir, fixed_id)
+            assert c_rec is not None
+            assert c_rec["status"] == "exited_ok"
+        finally:
+            sup.close()
     finally:
         shutil.rmtree(state_dir, ignore_errors=True)

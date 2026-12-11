@@ -714,6 +714,7 @@ def test_combined_output_and_journal_failure_reports_effective_unknown_across_re
 
             async def _run_case() -> str:
                 orig_await = sup._await_receipt
+                orig_transition = sup.store.transition
 
                 async def _delayed_await(*args, **kwargs):
                     deadline = time.monotonic() + 2.0
@@ -724,9 +725,14 @@ def test_combined_output_and_journal_failure_reports_effective_unknown_across_re
                         await asyncio.sleep(0.02)
                     return await orig_await(*args, **kwargs)
 
+                def _fail_post_launch_transition(jid, state, *args, **kwargs):
+                    if state != "queued":
+                        raise sqlite3.OperationalError("journal io error")
+                    return orig_transition(jid, state, *args, **kwargs)
+
                 with (
                     patch("switchyard.supervisor.server.uuid.uuid4", return_value=uuid.UUID(hex=fixed_id)),
-                    patch.object(sup.store, "transition", side_effect=sqlite3.OperationalError("journal io error")),
+                    patch.object(sup.store, "transition", side_effect=_fail_post_launch_transition),
                     patch.object(sup, "_await_receipt", side_effect=_delayed_await),
                 ):
                     with pytest.raises(ProtocolError) as exc_info:
