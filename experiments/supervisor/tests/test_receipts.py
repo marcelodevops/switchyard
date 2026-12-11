@@ -67,6 +67,26 @@ def wait_for_receipt_evidence(path: Path, *, job_id: str | None = None,
     return verdict
 
 
+def wait_for_verified_identity(pid: int, start_token: str, tag: str, *,
+                               message: str, timeout: float = 15.0) -> None:
+    """Wait until the recorded launch verifies as a live process.
+
+    The receipt is durable *before* the launcher ``execve``s the worker, so a
+    check taken the instant the receipt is confirmed can land inside that exec
+    window: on Linux ``/proc/<pid>/environ`` is momentarily empty while the new
+    image is installed, and ``verify()`` correctly fails closed on it.  Polling
+    waits that window out.  A worker that is really gone never verifies, so the
+    call still fails -- bounded, at the deadline, with this message.
+    """
+    live = identity.ProcessIdentity(pid, start_token, tag)
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if live.verify():
+            return
+        time.sleep(0.02)
+    raise AssertionError(f"{message} (pid {pid} never verified as the launch)")
+
+
 def seed_job(harness, job_id: str, root: Path, *, state: str | None = None,
              reason: str = "seeded launch", launch_tag: str | None = "a" * 32,
              launch_generation: str | None = "seeded-generation",
@@ -769,9 +789,10 @@ def test_mismatched_receipt_is_not_adopted_even_when_the_identity_verifies(
             path, job_id=job_id, pid=record.pid, start_token=record.start_token,
             tag="d" * 32, generation=record.generation,
         )
-        assert identity.ProcessIdentity(
-            record.pid, record.start_token, tag
-        ).verify(), "the live identity is still verifiable"
+        wait_for_verified_identity(
+            record.pid, record.start_token, tag,
+            message="the live identity is still verifiable",
+        )
         seed_job(
             harness, job_id, root, state="running", reason="seeded running launch",
             launch_tag=tag, worker_pid=record.pid, worker_start=record.start_token,
@@ -859,9 +880,10 @@ def test_receipt_disagreeing_with_the_persisted_launch_is_not_adopted(
             receipt.path_for(harness.state_dir, job_id)
         ).receipt
         assert record is not None
-        assert identity.ProcessIdentity(
-            record.pid, record.start_token, tag
-        ).verify(), "the recorded process is genuinely alive"
+        wait_for_verified_identity(
+            record.pid, record.start_token, tag,
+            message="the recorded process is genuinely alive",
+        )
         seed_job(
             harness, job_id, root,
             launch_tag=tag if wrong == "generation" else "g" * 32,
