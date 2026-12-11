@@ -778,6 +778,8 @@ class Supervisor:
             return self._list()
         if op == "result":
             return self._result(args)
+        if op == "acknowledge":
+            return self._acknowledge(args)
         if op == "submit":
             return await self._submit(args)
         if op == "wait":
@@ -1568,6 +1570,41 @@ class Supervisor:
                 await asyncio.sleep(min(0.02, remaining))
         return self._result({"job_id": job_id})
 
+    def _acknowledge(self, args: dict) -> dict:
+        job_id = require_str(args, "job_id")
+        if not self.journal_healthy:
+            raise ProtocolError("journal_unavailable", "journal is unhealthy; refusing acknowledgement")
+        row = self.store.get(job_id)
+        if row is None:
+            raise ProtocolError("unknown_job", "unknown job or invalid request")
+        effective_state, state_persisted, _ = self._effective_job_state(row)
+        if not state_persisted or effective_state not in ("succeeded", "failed", "reconciled"):
+            raise ProtocolError("unresolved_job", "cannot acknowledge an active or unresolved job")
+        if row["forgotten"]:
+            return {
+                "job_id": job_id,
+                "acknowledged": True,
+                "already_acknowledged": True,
+                "forgotten": True,
+                "state": effective_state,
+                "acknowledged_at": row["acknowledged_at"] if "acknowledged_at" in row.keys() else None,
+            }
+        try:
+            ack = self.store.acknowledge(job_id)
+        except (OSError, sqlite3.Error) as exc:
+            self.journal_healthy = False
+            raise ProtocolError("journal_unavailable", f"journal write failed: {exc}") from exc
+        if not ack["already_acknowledged"]:
+            self._release(Path(row["root"]), job_id)
+        return {
+            "job_id": job_id,
+            "acknowledged": True,
+            "already_acknowledged": ack["already_acknowledged"],
+            "forgotten": True,
+            "state": effective_state,
+            "acknowledged_at": ack["acknowledged_at"],
+        }
+
     def _result(self, args: dict) -> dict:
         job_id = require_str(args, "job_id")
         forget = require_bool(args, "forget", default=False)
@@ -1578,6 +1615,8 @@ class Supervisor:
         row = self.store.get(job_id)
         if row is None or row["forgotten"]:
             raise ProtocolError("unknown_job", "unknown job or invalid request")
+        if forget and not self.journal_healthy:
+            raise ProtocolError("journal_unavailable", "journal is unhealthy; refusing forget")
         if forget and (
             row["job_id"] in self.unpersisted_jobs
             or row["state"] not in ("succeeded", "failed", "reconciled")
@@ -1637,12 +1676,23 @@ class Supervisor:
             finalized = False
 
         if forget:
+            if storage_read_failed:
+                raise ProtocolError(
+                    "storage_unavailable",
+                    "cannot forget job when output retrieval failed",
+                )
+            if offset > 0 or has_more:
+                raise ProtocolError(
+                    "incomplete_read",
+                    "cannot forget job through partial or incomplete output retrieval",
+                )
             try:
-                self.store.forget(job_id)
+                ack = self.store.acknowledge(job_id)
             except (OSError, sqlite3.Error) as exc:
                 self.journal_healthy = False
                 raise ProtocolError("journal_unavailable", f"journal write failed: {exc}") from exc
-            self._release(Path(row["root"]), job_id)
+            if not ack["already_acknowledged"]:
+                self._release(Path(row["root"]), job_id)
 
         verdict, ident = self._launch_evidence(row, live=True)
         if verdict.ok and ident is not None:
