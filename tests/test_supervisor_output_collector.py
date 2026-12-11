@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -16,6 +17,7 @@ import uuid
 import pytest
 
 from switchyard.supervisor import (
+    OutputStore,
     ProtocolError,
     Supervisor,
     SupervisorClient,
@@ -335,9 +337,203 @@ def test_collector_handles_malformed_and_split_utf8_boundaries(tmp_path: Path) -
             res = client.wait(sub["job_id"], timeout_seconds=10.0)
             assert res["state"] == "succeeded"
             assert res["finalized"] is True
-            assert res["total_bytes"] == len(b"start-\xf0\x9f\x9a\x80-\xff\xfe-end")
-            assert "start-🚀-" in res["output"]
-            assert "-end" in res["output"]
+            raw_expected = b"start-\xf0\x9f\x9a\x80-\xff\xfe-end"
+            assert res["invalid_utf8_bytes"] == 2
+            assert res["total_bytes"] == len(raw_expected) - 2
+            assert res["total_bytes"] + res["dropped_bytes"] + res["invalid_utf8_bytes"] == len(raw_expected)
+            assert res["output"] == "start-🚀--end"
+        finally:
+            _stop_proc(proc, client)
+    finally:
+        shutil.rmtree(state_dir, ignore_errors=True)
+
+
+def test_collector_readiness_publication_window_and_fsync_failure(tmp_path: Path) -> None:
+    """Unconfirmed readiness records (no .commit / failed fsync) never launch a worker."""
+    state_dir = _make_state_dir()
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    (workspace / ".git").mkdir()
+    worker_ran = tmp_path / "worker_should_not_run.txt"
+    worker_bin = _make_worker_script(
+        tmp_path / "worker_never.py",
+        f"import pathlib\npathlib.Path({str(worker_ran)!r}).write_text('ran')\n",
+    )
+    workers_cfg = _write_workers_toml(tmp_path / "workers.toml", worker_bin)
+    cfg_path = _write_supervisor_toml(state_dir, workspace, workers_cfg)
+
+    try:
+        # 1. Deterministic publication-window check: record exists after replace,
+        #    but without .commit marker read_collector_record(..., require_confirmed=True) rejects it.
+        log_dir = tmp_path / "logs_window"
+        log_dir.mkdir(mode=0o700)
+        unconfirmed_id = "44444444444444444444444444444444"
+        collector._write_durably(
+            collector.collector_record_path(log_dir, unconfirmed_id),
+            json.dumps({
+                "job_id": unconfirmed_id,
+                "collector_pid": os.getpid(),
+                "collector_start_token": "tok",
+                "status": "ready",
+            }).encode("utf-8"),
+        )
+        assert collector.read_collector_record(log_dir, unconfirmed_id, require_confirmed=True) is None
+        assert collector.read_collector_record(log_dir, unconfirmed_id, require_confirmed=False) is not None
+
+        # 2. Real collector subprocess with injected _fsync_dir failure:
+        #    collector fails before writing .commit, supervisor refuses to launch worker.
+        sup = Supervisor(load_config(cfg_path))
+        try:
+            wrapper_py = tmp_path / "fail_fsync_collector.py"
+            wrapper_py.write_text(
+                "import sys\n"
+                "from switchyard.supervisor import collector\n"
+                "def _boom(_path):\n"
+                "    raise OSError('injected dir fsync failure')\n"
+                "collector._fsync_dir = _boom\n"
+                "raise SystemExit(collector.main(sys.argv[1:]))\n",
+                encoding="utf-8",
+            )
+            orig_argv = collector.collector_argv
+
+            def _wrapped_argv(ld: Path, jid: str, mb: int) -> list[str]:
+                return [sys.executable, str(wrapper_py), "--log-dir", str(ld), "--job-id", jid, "--max-bytes", str(mb)]
+
+            fixed_id = "55555555555555555555555555555555"
+
+            async def _run_case() -> dict:
+                with (
+                    patch("switchyard.supervisor.server.uuid.uuid4", return_value=uuid.UUID(hex=fixed_id)),
+                    patch.object(collector, "collector_argv", side_effect=_wrapped_argv),
+                ):
+                    with pytest.raises(ProtocolError) as exc_info:
+                        await sup._submit({"worker": "fake-agy", "workspace": "w1", "prompt": "hi"})
+                    assert exc_info.value.code == "collector_failed"
+                return sup._result({"job_id": fixed_id})
+
+            res = asyncio.run(_run_case())
+            assert not worker_ran.exists()
+            assert not collector.collector_commit_path(sup.output_store.output_dir, fixed_id).exists()
+            assert res["state"] == "unknown"
+            assert res["quarantined"] is True
+            assert res["collector"]["ready"] is False
+        finally:
+            sup.close()
+    finally:
+        shutil.rmtree(state_dir, ignore_errors=True)
+
+
+def test_strict_utf8_spool_carry_conservation_and_backward_compat(tmp_path: Path) -> None:
+    """Promoted strict UTF-8 mode preserves bounded carry, aligned caps, conservation, and legacy meta."""
+    log_dir = tmp_path / "logs"
+    store = OutputStore(log_dir, max_job_bytes=6, default_read_bytes=64, max_read_bytes=128, strict_utf8=True)
+    emoji = "🚀".encode("utf-8")  # 4 bytes
+
+    # Split 4-byte character + invalid orphan bytes across appends; carry stays <= 3 bytes.
+    r1 = store.append("strict-1", b"a" + emoji[:2])
+    assert r1.written_bytes == 1
+    assert len(store._carries.get("strict-1", b"")) == 2
+
+    # Malformed continuation stream does not grow carry and counts invalid_utf8_bytes.
+    r2 = store.append("strict-1", b" \x80\xff" + b"b" + emoji[:1])
+    assert len(store._carries.get("strict-1", b"")) <= 3
+    assert r2.invalid_utf8_bytes == 4  # emoji[:2] rejected on ' ' (2) + \x80 (1) + \xff (1)
+
+    # Exceed character-aligned cap (6 bytes max): "a b" (3) + "🚀" (4) > 6 -> cap at "a b" (3), drop "🚀cd".
+    r3 = store.append("strict-1", emoji[1:] + b"cd")
+    assert r3.truncated is True
+    assert r3.total_bytes == 3
+    assert r3.dropped_bytes == 6
+
+    # Trailing incomplete byte at finalize moves into invalid_utf8_bytes (byte conservation).
+    store.append("strict-2", b"hi" + emoji[:3])
+    assert len(store._carries.get("strict-2", b"")) == 3
+    store.finalize("strict-2")
+    assert "strict-2" not in store._carries
+    meta2 = store.metadata("strict-2")
+    assert meta2["total_bytes"] == 2
+    assert meta2["invalid_utf8_bytes"] == 3
+    assert meta2["dropped_bytes"] == 0
+    assert meta2["total_bytes"] + meta2["dropped_bytes"] + meta2["invalid_utf8_bytes"] == 5
+
+    # Backward compatibility: legacy .meta.json without invalid_utf8_bytes reads cleanly.
+    legacy_meta = log_dir / "legacy-1.meta.json"
+    legacy_meta.write_text(json.dumps({"truncated": False, "dropped_bytes": 0, "finalized": True}), encoding="utf-8")
+    os.chmod(legacy_meta, 0o600)
+    (log_dir / "legacy-1.log").write_text("hello", encoding="utf-8")
+    os.chmod(log_dir / "legacy-1.log", 0o600)
+    chunk = store.read("legacy-1")
+    assert chunk.text == "hello"
+    assert chunk.invalid_utf8_bytes == 0
+    assert chunk.finalized is True
+
+
+def test_collector_death_while_worker_active_is_detected_and_quarantined(tmp_path: Path) -> None:
+    """Killing the collector while its worker is active exposes dead collector, incomplete output, and quarantine."""
+    state_dir = _make_state_dir()
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    (workspace / ".git").mkdir()
+    worker_bin = _make_worker_script(
+        tmp_path / "worker_active.py",
+        "import sys, time\n"
+        "sys.stdout.write('before-kill\\n')\n"
+        "sys.stdout.flush()\n"
+        "time.sleep(0.8)\n",
+    )
+    workers_cfg = _write_workers_toml(tmp_path / "workers.toml", worker_bin)
+    cfg_path = _write_supervisor_toml(state_dir, workspace, workers_cfg)
+
+    try:
+        proc, client = _start_supervisor_proc(cfg_path, state_dir)
+        try:
+            sub = client.submit("fake-agy", "w1", "long run", idempotency_key="coll-death-1")
+            job_id = sub["job_id"]
+
+            # Wait until collector is live and ready.
+            deadline = time.monotonic() + 5.0
+            live_res = None
+            while time.monotonic() < deadline:
+                live_res = client.result(job_id)
+                if live_res["state"] == "running" and live_res["collector"]["alive"] is True:
+                    break
+                time.sleep(0.02)
+            assert live_res is not None
+            assert live_res["collector"]["alive"] is True
+            assert live_res["collector"]["ready"] is True
+            assert live_res["collector"]["historical_state"] == "ready"
+            c_pid = live_res["collector"]["pid"]
+            assert isinstance(c_pid, int) and c_pid > 0
+
+            # SIGKILL the collector while the worker is still active.
+            os.kill(c_pid, signal.SIGKILL)
+
+            # Wait for monitor to detect collector death while worker is active (or after).
+            deadline = time.monotonic() + 5.0
+            dead_res = None
+            while time.monotonic() < deadline:
+                dead_res = client.result(job_id)
+                if dead_res["collector"]["alive"] is False and dead_res["state"] == "unknown":
+                    break
+                time.sleep(0.03)
+            assert dead_res is not None
+            assert dead_res["collector"]["alive"] is False
+            assert dead_res["collector"]["ready"] is False
+            assert dead_res["collector"]["state"] == "dead"
+            assert dead_res["collector"]["historical_state"] == "ready"
+            assert dead_res["output_incomplete"] is True
+            assert dead_res["output_healthy"] is False
+            assert dead_res["degraded"] is True
+            assert dead_res["quarantined"] is True
+
+            # Even after worker exits 0, job stays unknown & quarantined, and replay never re-runs it.
+            final_res = client.wait(job_id, timeout_seconds=5.0)
+            assert final_res["state"] == "unknown"
+            assert final_res["quarantined"] is True
+            assert final_res["collector"]["ready"] is False
+            replay = client.submit("fake-agy", "w1", "long run", idempotency_key="coll-death-1")
+            assert replay["job_id"] == job_id
+            assert replay["replayed"] is True
         finally:
             _stop_proc(proc, client)
     finally:
