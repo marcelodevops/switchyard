@@ -179,7 +179,15 @@ def test_output_before_during_and_after_supervisor_sigkill(tmp_path: Path) -> No
 
         # Capture continued with no supervisor alive, well past the ~64 KiB pipe
         # buffer. Without an independent reader this write would block and the
-        # marker above would never appear.
+        # marker above would never appear. The marker is written by the worker,
+        # so wait for the collector to finish storing those bytes before reading
+        # (the worker can outrun the collector by a pipe buffer or two).
+        expected_during = len(b"PHASE:before\n") + 20 * 16384
+        _wait_for(
+            lambda: runtime.metadata(job_id, spool_dir=spool)["total_bytes"]
+            == expected_during,
+            message="collector to store all output written while the supervisor was dead",
+        )
         assert sup.poll() is not None
         text, meta = runtime.read_all(job_id, spool_dir=spool)
         assert text.count("D") == 20 * 16384

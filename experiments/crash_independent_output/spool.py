@@ -75,6 +75,17 @@ def _scan_utf8(data: bytes) -> tuple[bytes, int, bytes]:
     grow the carry buffer: the tail returned here is always a bounded partial
     character, never arbitrary rejected bytes.
     """
+    if not data:
+        return b"", 0, b""
+    try:
+        data.decode("utf-8")
+    except UnicodeDecodeError:
+        pass
+    else:
+        # Fast path: the C codec already proved every byte is storable, which is
+        # the normal case for worker output and avoids a per-byte Python loop.
+        return data, 0, b""
+
     out = bytearray()
     invalid = 0
     i = 0
