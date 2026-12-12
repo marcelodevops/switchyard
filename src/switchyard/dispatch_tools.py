@@ -8,7 +8,6 @@ import os
 from pathlib import Path
 import tomllib
 import sqlite3
-from unittest.mock import Base as _MockBase
 import uuid
 
 from .json_cli_worker import CodexWorker, OpenCodeWorker
@@ -85,10 +84,23 @@ class DispatchBridge:
                     if "workspace_lock_domain" in row.keys()
                     else None
                 )
+                reported_outcome = (
+                    row["worker_reported_outcome"]
+                    if "worker_reported_outcome" in row.keys()
+                    else None
+                )
+                raw_term = (
+                    row["termination_verified"]
+                    if "termination_verified" in row.keys()
+                    else None
+                )
+                termination_verified = None if raw_term is None else bool(raw_term)
                 self.jobs[job_id] = Job(
                     row["worker"], row["workspace"], row["state"],
                     row["output"], bool(row["truncated"]), root=root,
                     workspace_id=ws_id, workspace_lock_domain=lock_domain,
+                    worker_reported_outcome=reported_outcome,
+                    termination_verified=termination_verified,
                 )
                 if row["state"] in ("queued", "running", *UNRESOLVED_STATES):
                     self.busy.add(root)
@@ -211,40 +223,69 @@ class DispatchBridge:
         job.task.add_done_callback(lambda task: self._finish_task(job_id, job, task))
         return {"job_id": job_id, "state": job.state}
 
-    def _persist_transition(self, job_id, job, state, output="", truncated=False, reason=""):
+    def _persist_transition(
+        self,
+        job_id,
+        job,
+        state,
+        output="",
+        truncated=False,
+        reason="",
+        *,
+        worker_reported_outcome: str | None = None,
+        termination_verified: bool | None = None,
+    ):
         try:
-            self.store.transition(job_id, state, output, truncated, reason)
+            self.store.transition(
+                job_id,
+                state,
+                output,
+                truncated,
+                reason,
+                worker_reported_outcome=worker_reported_outcome,
+                termination_verified=termination_verified,
+            )
         except (OSError, sqlite3.Error):
             # The last durable state may still be queued/running. Never release
             # the reservation or advertise a terminal result without its commit.
             self.journal_healthy = False
             job.state = "unknown"
             job.state_persisted = False
+            if worker_reported_outcome is not None:
+                job.worker_reported_outcome = worker_reported_outcome
+            job.termination_verified = False
             job.output = "Journal write failed; execution outcome not durably established."
             return False
         job.state, job.output, job.truncated = state, output, truncated
+        if worker_reported_outcome is not None:
+            job.worker_reported_outcome = worker_reported_outcome
+        if termination_verified is not None:
+            job.termination_verified = termination_verified
         return True
 
     def _finish_task(self, job_id, job, task):
         if task.cancelled() and job.state == "queued":
-            self._persist_transition(job_id, job, "interrupted",
-                                     reason="invocation cancelled before scheduling")
+            self._persist_transition(
+                job_id,
+                job,
+                "interrupted",
+                reason="invocation cancelled before scheduling",
+                termination_verified=False,
+            )
 
     async def _run(self, job_id, job, worker, root, prompt):
         if not self._persist_transition(job_id, job, "running", reason="worker invocation starting"):
             return
+        reported_outcome: str | None = None
+        termination_verified = False
         try:
             result = await worker.execute(Task(prompt=prompt, working_directory=str(root)))
             raw = result.output.encode("utf-8")
             truncated = len(raw) > MAX_OUTPUT
             output = raw[:MAX_OUTPUT].decode("utf-8", errors="ignore")
             reported_outcome = "succeeded" if result.success else "failed"
-            termination_verified = (
-                result.termination_verified is True
-                or (result.termination_verified is None and isinstance(worker.execute, _MockBase))
-            )
-            job.worker_reported_outcome = reported_outcome
-            job.termination_verified = termination_verified
+            # Never release workspace ownership without explicit termination verification.
+            termination_verified = result.termination_verified is True
             if termination_verified:
                 state = reported_outcome
                 reason = (
@@ -258,19 +299,32 @@ class DispatchBridge:
                     "process termination unverified or descendants may remain"
                 )
         except asyncio.CancelledError:
-            job.termination_verified = False
-            self._persist_transition(job_id, job, "interrupted",
-                                     reason="worker invocation cancelled; descendants unconfirmed")
+            self._persist_transition(
+                job_id,
+                job,
+                "interrupted",
+                reason="worker invocation cancelled; descendants unconfirmed",
+                termination_verified=False,
+            )
             # Cancellation is not proof that descendants stopped.
             raise
         except Exception:
-            job.termination_verified = False
             state = "unknown"
             output = "Worker raised an unexpected error; inspect local worker diagnostics."
             truncated = False
             reason = "worker outcome unconfirmed"
+            termination_verified = False
         # Commit before exposing the result or releasing the workspace.
-        if (self._persist_transition(job_id, job, state, output, truncated, reason)
+        if (self._persist_transition(
+                job_id,
+                job,
+                state,
+                output,
+                truncated,
+                reason,
+                worker_reported_outcome=reported_outcome,
+                termination_verified=termination_verified,
+            )
                 and state in ("succeeded", "failed")
                 and job.termination_verified is True):
             try:

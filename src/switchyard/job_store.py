@@ -33,6 +33,8 @@ MIGRATIONS = (
     ("workspace_id", "TEXT"),
     ("workspace_lock_domain", "TEXT"),
     ("acknowledged_at", "TEXT"),
+    ("worker_reported_outcome", "TEXT"),
+    ("termination_verified", "INTEGER"),
 )
 
 
@@ -98,7 +100,8 @@ class JobStore:
                     idempotency_key TEXT, request_fingerprint TEXT,
                     collector_pid INTEGER, collector_start TEXT, collector_state TEXT,
                     workspace_id TEXT, workspace_lock_domain TEXT,
-                    acknowledged_at TEXT
+                    acknowledged_at TEXT,
+                    worker_reported_outcome TEXT, termination_verified INTEGER
                 );
                 CREATE TABLE IF NOT EXISTS transitions (
                     seq INTEGER PRIMARY KEY, job_id TEXT NOT NULL,
@@ -336,6 +339,8 @@ class JobStore:
         collector_pid: int | None = None,
         collector_start: str | None = None,
         collector_state: str | None = None,
+        worker_reported_outcome: str | None = None,
+        termination_verified: bool | None = None,
     ):
         timestamp = now()
         assignments = ["state=?", "output=?", "truncated=?", "updated_at=?"]
@@ -351,6 +356,8 @@ class JobStore:
             ("collector_pid", collector_pid),
             ("collector_start", collector_start),
             ("collector_state", collector_state),
+            ("worker_reported_outcome", worker_reported_outcome),
+            ("termination_verified", int(termination_verified) if termination_verified is not None else None),
         ):
             if value is not None:
                 assignments.append(f"{column}=?")
@@ -381,6 +388,8 @@ class JobStore:
         collector_pid: int | None = None,
         collector_start: str | None = None,
         collector_state: str | None = None,
+        worker_reported_outcome: str | None = None,
+        termination_verified: bool | None = None,
     ):
         with self._tx_lock:
             self._require_open()
@@ -401,6 +410,8 @@ class JobStore:
                     collector_pid=collector_pid,
                     collector_start=collector_start,
                     collector_state=collector_state,
+                    worker_reported_outcome=worker_reported_outcome,
+                    termination_verified=termination_verified,
                 )
 
     def visible(self):
