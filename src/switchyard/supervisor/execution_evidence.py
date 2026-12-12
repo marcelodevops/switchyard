@@ -366,7 +366,9 @@ def _unlink_quietly(path: Path) -> None:
 
 
 @contextmanager
-def _publish_lock(path: Path, *, exclusive: bool, timeout: float):
+def _publish_lock(
+    path: Path, *, exclusive: bool, timeout: float, create: bool = True,
+):
     """Hold the publication lock of one record.
 
     Exclusion, not just ordering: the writer keeps the lock for its whole
@@ -375,14 +377,33 @@ def _publish_lock(path: Path, *, exclusive: bool, timeout: float):
     with its holder, an acquirable lock means "this record is not being
     published right now" - the reader still has to check the confirmation to
     learn whether the last publication reached the disk.
+
+    Only a writer passes ``create=True``.  A reader must never add files to the
+    evidence it inspects, so it opens the lock read-only and *without* creating
+    it: sealed or read-only evidence directories stay readable, and a read-only
+    inspection cannot be mistaken for a mutation.  A writer creates its lock
+    before any of its bytes can become visible, so a lock that does not exist
+    means no publication of this record has started; the reader is then handed
+    ``False`` and must re-check for a publisher that began while it read.
     """
     lock = lock_path(path)
     if os.path.islink(lock):
         raise EvidenceError("the evidence publish lock must not be a symlink")
-    fd = os.open(lock, os.O_CREAT | os.O_RDWR | _O_NOFOLLOW, 0o600)
+    flags = os.O_RDONLY | _O_NOFOLLOW
+    if create:
+        flags |= os.O_CREAT | os.O_RDWR
+    try:
+        fd = os.open(lock, flags, 0o600)
+    except FileNotFoundError:
+        if create:
+            raise
+        yield False
+        return
     mode = fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH
     deadline = time.monotonic() + timeout
     try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise EvidenceError(f"evidence publish lock {lock} is not a file")
         while True:
             try:
                 fcntl.flock(fd, mode | fcntl.LOCK_NB)
@@ -398,7 +419,7 @@ def _publish_lock(path: Path, *, exclusive: bool, timeout: float):
                         f" {timeout:.2f}s"
                     ) from exc
                 time.sleep(_LOCK_POLL)
-        yield
+        yield True
     finally:
         # Closing the descriptor releases the lock.  A process that dies instead
         # leaves the file behind but not the lock, which is the point.
@@ -539,6 +560,12 @@ def read_record(path: Path, *, kind: str) -> Record:
     in which a failed ``fsync`` would revoke it - is ``unconfirmed`` rather than
     evidence.  A publication in flight and a lock that cannot be taken are
     answered the same way: not evidence.
+
+    Reading never creates the lock: a writer creates it before its bytes can be
+    seen, so when it is absent nothing has been published yet.  The record is
+    then classified without a lock and the lock is probed again - a publisher
+    that started meanwhile is visible there and makes the read repeat itself
+    under the shared lock.  This keeps sealed, read-only evidence readable.
     """
     if kind not in RECORD_KINDS:
         raise ValueError(f"{kind!r} is not an evidence record kind")
@@ -549,8 +576,17 @@ def read_record(path: Path, *, kind: str) -> Record:
     if not parent.is_dir():
         return Record(kind, MISSING, f"no {kind} evidence was recorded")
     try:
-        with _publish_lock(path, exclusive=False, timeout=READ_LOCK_TIMEOUT):
-            return _classify(path, kind=kind)
+        with _publish_lock(
+            path, exclusive=False, timeout=READ_LOCK_TIMEOUT, create=False,
+        ) as held:
+            record = _classify(path, kind=kind)
+        if not held and os.path.lexists(lock_path(path)):
+            # A publisher started while this record was read unlocked.  Its
+            # lock outlives its publication, so it is safe to repeat the read
+            # under it: a revocation from that publisher cannot slip past.
+            with _publish_lock(path, exclusive=False, timeout=READ_LOCK_TIMEOUT):
+                record = _classify(path, kind=kind)
+        return record
     except LockTimeout as exc:
         return Record(kind, UNCONFIRMED, f"{kind} evidence is being published: {exc}")
     except (EvidenceError, OSError) as exc:

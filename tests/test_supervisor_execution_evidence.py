@@ -238,6 +238,56 @@ def test_reader_rejects_records_their_writer_never_confirmed(tmp_path: Path) -> 
     assert _read(tmp_path, ev.EXEC).state == ev.OK
 
 
+def test_reading_evidence_never_creates_lock_files(tmp_path: Path) -> None:
+    _expectation(tmp_path)
+    _launch(tmp_path)
+    evidence_dir = ev.record_path(tmp_path, JOB, ev.EXEC).parent
+    for lock in list(evidence_dir.glob(".*.lock")) + list(
+        (tmp_path / ev.EXPECTATIONS_DIRNAME).glob(".*.lock")
+    ):
+        lock.unlink()
+    before = sorted(path.name for path in evidence_dir.iterdir())
+
+    # Present, absent and unconfirmed records must all be classified without
+    # adding a lock - a read may not mutate the evidence tree it inspects.
+    assert _read(tmp_path, ev.EXPECTATION).ok
+    assert _read(tmp_path, ev.LAUNCH).ok
+    assert _read(tmp_path, ev.EXEC).state == ev.MISSING
+    assert _read(tmp_path, ev.REFUSAL).state == ev.MISSING
+
+    assert sorted(path.name for path in evidence_dir.iterdir()) == before
+    assert not list((tmp_path / ev.EXPECTATIONS_DIRNAME).glob(".*.lock"))
+
+
+def test_sealed_read_only_evidence_stays_readable(tmp_path: Path) -> None:
+    _expectation(tmp_path)
+    _launch(tmp_path)
+    _exec(tmp_path)
+    _exit(tmp_path)
+    evidence_dir = ev.record_path(tmp_path, JOB, ev.EXEC).parent
+    expectations_dir = tmp_path / ev.EXPECTATIONS_DIRNAME
+    for lock in list(evidence_dir.glob(".*.lock")) + list(
+        expectations_dir.glob(".*.lock")
+    ):
+        lock.unlink()
+    sealed = [evidence_dir, expectations_dir, tmp_path]
+    for path in sealed:
+        os.chmod(path, 0o500)
+    try:
+        assert _read(tmp_path, ev.EXEC).ok
+        evidence = ev.inspect(tmp_path, JOB)
+        assert evidence.outcome == ev.SUCCEEDED
+        assert evidence.execution_confirmed
+    finally:
+        for path in sealed:
+            os.chmod(path, 0o700)
+
+    # The sealed inspection added nothing: no lock file appeared beside records
+    # that never had one.
+    assert not list(evidence_dir.glob(".*.lock"))
+    assert not list(expectations_dir.glob(".*.lock"))
+
+
 def test_reader_rejects_malformed_oversized_and_symlinked_records(
     tmp_path: Path,
 ) -> None:
