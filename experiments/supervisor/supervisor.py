@@ -688,6 +688,8 @@ class Supervisor:
                 await self._reap(process)
                 status = "was terminated"
             else:
+                if process.poll() is not None:
+                    await self._reap(process)
                 status = "termination could not be established"
             raise ProtocolError(
                 "journal_unavailable",
@@ -746,6 +748,8 @@ class Supervisor:
                 await self._reap(process)
                 status = "the launched group was terminated after a verified identity check"
             else:
+                if process.poll() is not None:
+                    await self._reap(process)
                 status = "termination of the launched group could not be established"
         elif process.poll() is not None:
             await self._reap(process)
