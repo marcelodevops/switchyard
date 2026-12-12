@@ -1423,6 +1423,7 @@ class Supervisor:
                     receipt_state=(receipt.OK if ident is None else receipt.MISMATCHED),
                     receipt=verdict.receipt.to_json() if verdict.receipt else None,
                 )
+            await self._reap_or_track(job_id, popen)
             raise ProtocolError(
                 "identity_unverified",
                 f"worker {job_id} could not be identified; termination unverified"
