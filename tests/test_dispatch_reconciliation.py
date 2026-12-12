@@ -232,7 +232,7 @@ async def test_reconciliation_rejects_active_and_terminal_jobs(tmp_path):
     async def waiting(task):
         started.set()
         await release.wait()
-        return Result(output="done", worker_name="agy")
+        return Result(output="done", worker_name="agy", termination_verified=True)
 
     worker.execute = AsyncMock(side_effect=waiting)
     try:
@@ -386,7 +386,7 @@ async def test_workspace_available_for_new_dispatch_after_reconciliation(tmp_pat
         )
         assert root not in bridge.busy
 
-        worker.execute = AsyncMock(return_value=Result(output="fresh run", worker_name="agy"))
+        worker.execute = AsyncMock(return_value=Result(output="fresh run", worker_name="agy", termination_verified=True))
         next_job = await bridge.submit("agy", "alias", "new authorized task")
         await bridge.jobs[next_job["job_id"]].task
         assert bridge.result(next_job["job_id"])["state"] == "succeeded"

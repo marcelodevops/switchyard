@@ -28,7 +28,7 @@ def setup(tmp_path):
 @pytest.mark.asyncio
 async def test_explicit_dispatch_result_and_forget(tmp_path):
     bridge, worker, root = setup(tmp_path)
-    worker.execute = AsyncMock(return_value=Result(output="report", worker_name="agy"))
+    worker.execute = AsyncMock(return_value=Result(output="report", worker_name="agy", termination_verified=True))
     submitted = await bridge.submit("agy", "pipebridge", "fix the test")
     await bridge.jobs[submitted["job_id"]].task
     task = worker.execute.call_args.args[0]
@@ -46,7 +46,7 @@ async def test_reject_unknown_target_and_busy_alias_without_dispatch(tmp_path):
     event = asyncio.Event()
     async def waiting(task):
         await event.wait()
-        return Result(output="done", worker_name="agy")
+        return Result(output="done", worker_name="agy", termination_verified=True)
     worker.execute = AsyncMock(side_effect=waiting)
     for args in [("unknown", "pipebridge", "x"), ("agy", "../escape", "x"),
                  ("agy", "pipebridge", ""), ("agy", "pipebridge", "x" * 32769)]:
@@ -66,7 +66,7 @@ async def test_reject_unknown_target_and_busy_alias_without_dispatch(tmp_path):
 @pytest.mark.asyncio
 async def test_failure_and_output_bound_release_workspace(tmp_path):
     bridge, worker, root = setup(tmp_path)
-    worker.execute = AsyncMock(return_value=Result(output="x" * (MAX_OUTPUT+1), worker_name="agy", success=False))
+    worker.execute = AsyncMock(return_value=Result(output="x" * (MAX_OUTPUT+1), worker_name="agy", success=False, termination_verified=True))
     job = await bridge.submit("agy", "pipebridge", "x")
     await bridge.jobs[job["job_id"]].task
     result = bridge.result(job["job_id"])
@@ -159,7 +159,7 @@ async def test_interrupted_job_quarantines_workspace_after_reopen(tmp_path):
 @pytest.mark.asyncio
 async def test_forget_preserves_journal_but_hides_result_across_restart(tmp_path):
     bridge, worker, root = setup(tmp_path)
-    worker.execute = AsyncMock(return_value=Result(output="evidence", worker_name="agy"))
+    worker.execute = AsyncMock(return_value=Result(output="evidence", worker_name="agy", termination_verified=True))
     job_id = (await bridge.submit("agy", "pipebridge", "x"))["job_id"]
     await bridge.jobs[job_id].task
     bridge.result(job_id, forget=True)
@@ -193,7 +193,7 @@ async def test_persistence_failure_prevents_worker_invocation(tmp_path):
 @pytest.mark.asyncio
 async def test_failed_report_and_assignment_survive_restart(tmp_path):
     bridge, worker, root = setup(tmp_path)
-    worker.execute = AsyncMock(return_value=Result(output="failure evidence", worker_name="agy", success=False))
+    worker.execute = AsyncMock(return_value=Result(output="failure evidence", worker_name="agy", success=False, termination_verified=True))
     job_id = (await bridge.submit("agy", "pipebridge", "original prompt"))["job_id"]
     await bridge.jobs[job_id].task
     bridge.close()
@@ -213,7 +213,7 @@ async def test_failed_report_and_assignment_survive_restart(tmp_path):
 @pytest.mark.parametrize("failed_state", ["running", "succeeded"])
 async def test_transition_write_failure_is_unknown_and_quarantined(tmp_path, failed_state):
     bridge, worker, root = setup(tmp_path)
-    worker.execute = AsyncMock(return_value=Result(output="report", worker_name="agy"))
+    worker.execute = AsyncMock(return_value=Result(output="report", worker_name="agy", termination_verified=True))
     original = bridge.store.transition
 
     def transition(job_id, state, *args, **kwargs):

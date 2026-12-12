@@ -144,7 +144,7 @@ async def test_legacy_dispatch_rejected_when_supervisor_owns_workspace(tmp_path:
     cfg = _write_supervisor_cfg(state_dir, workers_toml, {"w1": workspace})
     proc, client = _start_supervisor(cfg)
     legacy_worker = AgyWorker("agy", {"coding"})
-    legacy_worker.execute = AsyncMock(return_value=Result(output="legacy-ok", worker_name="agy"))
+    legacy_worker.execute = AsyncMock(return_value=Result(output="legacy-ok", worker_name="agy", termination_verified=True))
     registry = WorkerRegistry()
     registry.register(legacy_worker)
     legacy_db = tmp_path / "legacy.sqlite3"
@@ -197,7 +197,7 @@ async def test_supervisor_rejected_when_legacy_owns_workspace(tmp_path: Path) ->
     async def blocking_legacy(_task):
         started.set()
         await release_legacy.wait()
-        return Result(output="legacy-done", worker_name="agy")
+        return Result(output="legacy-done", worker_name="agy", termination_verified=True)
 
     legacy_worker = AgyWorker("agy", {"coding"})
     legacy_worker.execute = AsyncMock(side_effect=blocking_legacy)
@@ -252,7 +252,7 @@ async def test_independent_worktrees_execute_concurrently_across_backends(tmp_pa
     async def legacy_exec(_task):
         legacy_started.set()
         await legacy_release.wait()
-        return Result(output="wt1-ok", worker_name="agy")
+        return Result(output="wt1-ok", worker_name="agy", termination_verified=True)
 
     legacy_worker = AgyWorker("agy", {"coding"})
     legacy_worker.execute = AsyncMock(side_effect=legacy_exec)
@@ -373,7 +373,7 @@ async def test_legacy_fail_closed_on_lock_and_journal_errors(tmp_path: Path) -> 
     (workspace / ".git").mkdir()
 
     worker = AgyWorker("agy", {"coding"})
-    worker.execute = AsyncMock(return_value=Result(output="ok", worker_name="agy"))
+    worker.execute = AsyncMock(return_value=Result(output="ok", worker_name="agy", termination_verified=True))
     registry = WorkerRegistry()
     registry.register(worker)
     bridge = DispatchBridge(registry, {"w1": workspace}, tmp_path / "legacy.sqlite3")
@@ -584,3 +584,110 @@ async def test_legacy_subprocess_timeout_retains_quarantine(tmp_path: Path) -> N
         bridge.close()
         _stop_proc(proc, client)
         shutil.rmtree(state_dir, ignore_errors=True)
+
+
+@pytest.mark.asyncio
+async def test_missing_termination_evidence_fails_closed_regardless_of_worker(tmp_path: Path) -> None:
+    """Mocked or custom worker returning Result without termination_verified must fail closed."""
+    state_dir = _make_state_dir()
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    (workspace / ".git").mkdir()
+
+    sup_script = _write_worker_script(tmp_path / "sup_worker.py")
+    workers_toml = _write_workers_toml(tmp_path / "workers.toml", sup_script)
+    cfg = _write_supervisor_cfg(state_dir, workers_toml, {"w1": workspace})
+    proc, client = _start_supervisor(cfg)
+
+    worker = AgyWorker("agy", {"coding"})
+    worker.execute = AsyncMock(return_value=Result(output="ok", worker_name="agy"))
+    assert worker.execute.return_value.termination_verified is None
+    registry = WorkerRegistry()
+    registry.register(worker)
+    bridge = DispatchBridge(registry, {"w1": workspace}, tmp_path / "legacy.sqlite3")
+
+    try:
+        sub = await bridge.submit("agy", "w1", "missing evidence")
+        job_id = sub["job_id"]
+        await bridge.jobs[job_id].task
+
+        res = bridge.result(job_id)
+        assert res["state"] == "unknown"
+        assert res["worker_reported_outcome"] == "succeeded"
+        assert res["termination_verified"] is False
+        assert workspace.resolve() in bridge.busy
+        assert WorkspaceLockStore().owner(workspace) is not None
+
+        with pytest.raises(ProtocolError) as exc_busy:
+            client.submit("fake-agy", "w1", "blocked on missing evidence")
+        assert exc_busy.value.code == "workspace_busy"
+    finally:
+        bridge.close()
+        _stop_proc(proc, client)
+        shutil.rmtree(state_dir, ignore_errors=True)
+
+
+@pytest.mark.asyncio
+async def test_termination_evidence_persists_across_restart_and_distinguishes_legacy_null(tmp_path: Path) -> None:
+    """Persisted termination_verified (True/False) survives restart and stays distinct from NULL."""
+    ws_unverified = tmp_path / "ws_unverified"
+    ws_verified = tmp_path / "ws_verified"
+    ws_legacy = tmp_path / "ws_legacy"
+    for ws in (ws_unverified, ws_verified, ws_legacy):
+        ws.mkdir()
+        (ws / ".git").mkdir()
+
+    db_path = tmp_path / "legacy.sqlite3"
+    worker = AgyWorker("agy", {"coding"})
+    registry = WorkerRegistry()
+    registry.register(worker)
+
+    bridge1 = DispatchBridge(
+        registry,
+        {"w_unv": ws_unverified, "w_ver": ws_verified, "w_leg": ws_legacy},
+        db_path,
+    )
+    try:
+        worker.execute = AsyncMock(
+            return_value=Result(output="unv", worker_name="agy", success=True, termination_verified=False)
+        )
+        unv_id = (await bridge1.submit("agy", "w_unv", "unverified job"))["job_id"]
+        await bridge1.jobs[unv_id].task
+
+        worker.execute = AsyncMock(
+            return_value=Result(output="ver", worker_name="agy", success=True, termination_verified=True)
+        )
+        ver_id = (await bridge1.submit("agy", "w_ver", "verified job"))["job_id"]
+        await bridge1.jobs[ver_id].task
+
+        # Simulate a pre-migration historical row where the new columns are NULL.
+        bridge1.store.create("legacy-null-job", "agy", "w_leg", ws_legacy, "old job")
+        bridge1.store.transition("legacy-null-job", "unknown", "old output", False, "legacy unknown")
+    finally:
+        bridge1.close()
+
+    bridge2 = DispatchBridge(
+        registry,
+        {"w_unv": ws_unverified, "w_ver": ws_verified, "w_leg": ws_legacy},
+        db_path,
+    )
+    try:
+        unv_res = bridge2.result(unv_id)
+        assert unv_res["state"] == "unknown"
+        assert unv_res["worker_reported_outcome"] == "succeeded"
+        assert unv_res["termination_verified"] is False
+        assert ws_unverified.resolve() in bridge2.busy
+
+        ver_res = bridge2.result(ver_id)
+        assert ver_res["state"] == "succeeded"
+        assert ver_res["worker_reported_outcome"] == "succeeded"
+        assert ver_res["termination_verified"] is True
+        assert ws_verified.resolve() not in bridge2.busy
+
+        leg_res = bridge2.result("legacy-null-job")
+        assert leg_res["state"] == "unknown"
+        assert leg_res["worker_reported_outcome"] is None
+        assert leg_res["termination_verified"] is None
+        assert ws_legacy.resolve() in bridge2.busy
+    finally:
+        bridge2.close()
