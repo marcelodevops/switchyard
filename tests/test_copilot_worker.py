@@ -1,6 +1,7 @@
 """Tests for the GitHub Copilot CLI worker."""
 
 import asyncio
+import os
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -45,6 +46,7 @@ async def test_copilot_worker_runs_headless_with_scoped_permissions(monkeypatch)
     assert kwargs == {
         "stdout": asyncio.subprocess.PIPE,
         "stderr": asyncio.subprocess.PIPE,
+        **({"start_new_session": True} if os.name == "posix" else {}),
     }
 
 

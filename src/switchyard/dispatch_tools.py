@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 from dataclasses import dataclass
+import os
 from pathlib import Path
 import tomllib
 import sqlite3
@@ -16,8 +17,15 @@ from .qoder_worker import QoderWorker
 from .config import build_registry_from_config
 from .models import Task
 from .job_store import JobStore, RECONCILIATION_DECISIONS, UNRESOLVED_STATES
+from .workspace_lock import (
+    WorkspaceBusyError,
+    WorkspaceLockError,
+    WorkspaceLockStore,
+    canonical_workspace_root,
+)
 
 CLI_WORKERS = (AgyWorker, CopilotWorker, QoderWorker, CodexWorker, OpenCodeWorker)
+DEFAULT_STATE_DB = Path.home() / ".local/state/switchyard/dispatch.sqlite3"
 MAX_JOBS = 128
 MAX_PROMPT = 32_768
 MAX_OUTPUT = 65_536
@@ -35,6 +43,10 @@ class Job:
     task: asyncio.Task | None = None
     root: Path | None = None
     state_persisted: bool = True
+    workspace_id: str | None = None
+    workspace_lock_domain: str | None = None
+    worker_reported_outcome: str | None = None
+    termination_verified: bool | None = None
 
 
 class DispatchBridge:
@@ -58,16 +70,62 @@ class DispatchBridge:
             self.workspaces[name] = resolved
         self.jobs: dict[str, Job] = {}
         self.busy: set[Path] = set()
+        self.state_db = Path(state_db)
+        self.workspace_locks = WorkspaceLockStore()
         self.store = JobStore(state_db)
         self.journal_healthy = True
-        for row in self.store.visible():
-            root = Path(row["root"])
-            self.jobs[row["job_id"]] = Job(
-                row["worker"], row["workspace"], row["state"],
-                row["output"], bool(row["truncated"]), root=root,
-            )
-            if row["state"] in UNRESOLVED_STATES:
-                self.busy.add(root)
+        try:
+            for row in self.store.visible():
+                root = Path(row["root"])
+                job_id = row["job_id"]
+                ws_id = row["workspace_id"] if "workspace_id" in row.keys() else None
+                lock_domain = (
+                    row["workspace_lock_domain"]
+                    if "workspace_lock_domain" in row.keys()
+                    else None
+                )
+                reported_outcome = (
+                    row["worker_reported_outcome"]
+                    if "worker_reported_outcome" in row.keys()
+                    else None
+                )
+                raw_term = (
+                    row["termination_verified"]
+                    if "termination_verified" in row.keys()
+                    else None
+                )
+                termination_verified = None if raw_term is None else bool(raw_term)
+                self.jobs[job_id] = Job(
+                    row["worker"], row["workspace"], row["state"],
+                    row["output"], bool(row["truncated"]), root=root,
+                    workspace_id=ws_id, workspace_lock_domain=lock_domain,
+                    worker_reported_outcome=reported_outcome,
+                    termination_verified=termination_verified,
+                )
+                if row["state"] in ("queued", "running", *UNRESOLVED_STATES):
+                    self.busy.add(root)
+                    self.workspace_locks.acquire(
+                        canonical_workspace_root(root),
+                        job_id,
+                        state_dir=self.state_db.parent,
+                        state_db=self.state_db,
+                        supervisor_generation="legacy-dispatch:recovery",
+                        exclusive_same_db=True,
+                    )
+                elif row["state"] in ("succeeded", "failed", "reconciled"):
+                    try:
+                        self.workspace_locks.release(
+                            root,
+                            job_id,
+                            state_db=self.state_db,
+                            workspace_id=ws_id,
+                            expected_lock_domain=lock_domain,
+                        )
+                    except WorkspaceLockError:
+                        pass
+        except Exception:
+            self.store.close()
+            raise
 
     def close(self):
         if any(job.task and not job.task.done() for job in self.jobs.values()):
@@ -115,50 +173,139 @@ class DispatchBridge:
         if len(self.jobs) >= MAX_JOBS:
             raise ValueError("job capacity reached; forget completed results")
         job_id = uuid.uuid4().hex
-        job = Job(worker, workspace, root=root)
         try:
-            self.store.create(job_id, worker, workspace, root, prompt)
+            canonical = canonical_workspace_root(root)
+            owner_rec = self.workspace_locks.acquire(
+                canonical,
+                job_id,
+                state_dir=self.state_db.parent,
+                state_db=self.state_db,
+                supervisor_generation=f"legacy-dispatch:{os.getpid()}",
+                exclusive_same_db=True,
+            )
+        except WorkspaceBusyError as exc:
+            raise ValueError(f"workspace already reserved or quarantined: {exc}") from exc
+        except WorkspaceLockError as exc:
+            raise ValueError(f"workspace lock error: {exc}") from exc
+        job = Job(
+            worker,
+            workspace,
+            root=canonical,
+            workspace_id=owner_rec.workspace_id,
+            workspace_lock_domain=owner_rec.lock_domain,
+        )
+        try:
+            self.store.create(
+                job_id,
+                worker,
+                workspace,
+                canonical,
+                prompt,
+                workspace_id=owner_rec.workspace_id,
+                workspace_lock_domain=owner_rec.lock_domain,
+            )
         except (OSError, sqlite3.Error):
             self.journal_healthy = False
+            try:
+                self.workspace_locks.release(
+                    canonical,
+                    job_id,
+                    state_db=self.state_db,
+                    workspace_id=owner_rec.workspace_id,
+                    expected_lock_domain=owner_rec.lock_domain,
+                )
+            except WorkspaceLockError:
+                pass
             raise
         self.jobs[job_id] = job
-        self.busy.add(root)
-        job.task = asyncio.create_task(self._run(job_id, job, selected, root, prompt))
+        self.busy.add(canonical)
+        job.task = asyncio.create_task(self._run(job_id, job, selected, canonical, prompt))
         job.task.add_done_callback(lambda task: self._finish_task(job_id, job, task))
         return {"job_id": job_id, "state": job.state}
 
-    def _persist_transition(self, job_id, job, state, output="", truncated=False, reason=""):
+    def _persist_transition(
+        self,
+        job_id,
+        job,
+        state,
+        output="",
+        truncated=False,
+        reason="",
+        *,
+        worker_reported_outcome: str | None = None,
+        termination_verified: bool | None = None,
+    ):
         try:
-            self.store.transition(job_id, state, output, truncated, reason)
+            self.store.transition(
+                job_id,
+                state,
+                output,
+                truncated,
+                reason,
+                worker_reported_outcome=worker_reported_outcome,
+                termination_verified=termination_verified,
+            )
         except (OSError, sqlite3.Error):
             # The last durable state may still be queued/running. Never release
             # the reservation or advertise a terminal result without its commit.
             self.journal_healthy = False
             job.state = "unknown"
             job.state_persisted = False
+            if worker_reported_outcome is not None:
+                job.worker_reported_outcome = worker_reported_outcome
+            job.termination_verified = False
             job.output = "Journal write failed; execution outcome not durably established."
             return False
         job.state, job.output, job.truncated = state, output, truncated
+        if worker_reported_outcome is not None:
+            job.worker_reported_outcome = worker_reported_outcome
+        if termination_verified is not None:
+            job.termination_verified = termination_verified
         return True
 
     def _finish_task(self, job_id, job, task):
         if task.cancelled() and job.state == "queued":
-            self._persist_transition(job_id, job, "interrupted",
-                                     reason="invocation cancelled before scheduling")
+            self._persist_transition(
+                job_id,
+                job,
+                "interrupted",
+                reason="invocation cancelled before scheduling",
+                termination_verified=False,
+            )
 
     async def _run(self, job_id, job, worker, root, prompt):
         if not self._persist_transition(job_id, job, "running", reason="worker invocation starting"):
             return
+        reported_outcome: str | None = None
+        termination_verified = False
         try:
             result = await worker.execute(Task(prompt=prompt, working_directory=str(root)))
             raw = result.output.encode("utf-8")
             truncated = len(raw) > MAX_OUTPUT
             output = raw[:MAX_OUTPUT].decode("utf-8", errors="ignore")
-            state = "succeeded" if result.success else "failed"
-            reason = "worker reported outcome; not independently verified"
+            reported_outcome = "succeeded" if result.success else "failed"
+            # Never release workspace ownership without explicit termination verification.
+            termination_verified = result.termination_verified is True
+            if termination_verified:
+                state = reported_outcome
+                reason = (
+                    "worker reported outcome and process group termination verified; "
+                    "not independently verified"
+                )
+            else:
+                state = "unknown"
+                reason = (
+                    f"worker reported {reported_outcome}; "
+                    "process termination unverified or descendants may remain"
+                )
         except asyncio.CancelledError:
-            self._persist_transition(job_id, job, "interrupted",
-                                     reason="worker invocation cancelled; descendants unconfirmed")
+            self._persist_transition(
+                job_id,
+                job,
+                "interrupted",
+                reason="worker invocation cancelled; descendants unconfirmed",
+                termination_verified=False,
+            )
             # Cancellation is not proof that descendants stopped.
             raise
         except Exception:
@@ -166,10 +313,32 @@ class DispatchBridge:
             output = "Worker raised an unexpected error; inspect local worker diagnostics."
             truncated = False
             reason = "worker outcome unconfirmed"
+            termination_verified = False
         # Commit before exposing the result or releasing the workspace.
-        if (self._persist_transition(job_id, job, state, output, truncated, reason)
-                and state in ("succeeded", "failed")):
-            self.busy.discard(root)
+        if (self._persist_transition(
+                job_id,
+                job,
+                state,
+                output,
+                truncated,
+                reason,
+                worker_reported_outcome=reported_outcome,
+                termination_verified=termination_verified,
+            )
+                and state in ("succeeded", "failed")
+                and job.termination_verified is True):
+            try:
+                self.workspace_locks.release(
+                    root,
+                    job_id,
+                    state_db=self.state_db,
+                    workspace_id=job.workspace_id,
+                    expected_lock_domain=job.workspace_lock_domain,
+                )
+            except WorkspaceLockError:
+                pass
+            else:
+                self.busy.discard(root)
 
     def result(self, job_id: str, forget: bool = False) -> dict:
         if not isinstance(job_id, str) or job_id not in self.jobs or type(forget) is not bool:
@@ -180,9 +349,19 @@ class DispatchBridge:
         result = {"job_id": job_id, "worker": job.worker, "workspace": job.workspace,
                   "state": job.state, "output": job.output, "truncated": job.truncated,
                   "history": self.store.history(job_id), "verified": False,
+                  "worker_reported_outcome": job.worker_reported_outcome,
+                  "termination_verified": job.termination_verified,
                   "reconciliation": self.store.reconciliation(job_id),
                   "state_persisted": job.state_persisted, "journal_healthy": self.journal_healthy}
         if forget:
+            if job.root is not None:
+                self.workspace_locks.release(
+                    job.root,
+                    job_id,
+                    state_db=self.state_db,
+                    workspace_id=job.workspace_id,
+                    expected_lock_domain=job.workspace_lock_domain,
+                )
             self.store.forget(job_id)
             del self.jobs[job_id]
         return result
@@ -236,13 +415,21 @@ class DispatchBridge:
             raise
         job.state = "reconciled"
         job.state_persisted = True
-        if job.root is not None and not any(
-            other_id != job_id
-            and other.root == job.root
-            and other.state in ("queued", "running", *UNRESOLVED_STATES)
-            for other_id, other in self.jobs.items()
-        ):
-            self.busy.discard(job.root)
+        if job.root is not None:
+            self.workspace_locks.release(
+                job.root,
+                job_id,
+                state_db=self.state_db,
+                workspace_id=job.workspace_id,
+                expected_lock_domain=job.workspace_lock_domain,
+            )
+            if not any(
+                other_id != job_id
+                and other.root == job.root
+                and other.state in ("queued", "running", *UNRESOLVED_STATES)
+                for other_id, other in self.jobs.items()
+            ):
+                self.busy.discard(job.root)
         return {
             **record,
             "state": job.state,
@@ -289,20 +476,24 @@ def build_server(bridge: DispatchBridge):
     return server
 
 
-def main():
+def main(argv: list[str] | None = None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--workers", type=Path, required=False)
     parser.add_argument("--workspaces", type=Path, required=False,
                         help="Operator-controlled TOML: [workspaces] alias = absolute Git worktree path")
-    parser.add_argument("--state-db", type=Path,
-                        default=Path.home() / ".local/state/switchyard/dispatch.sqlite3",
+    parser.add_argument("--state-db", type=Path, default=None,
                         help="Private local SQLite journal; use the same path across restarts")
     parser.add_argument("--supervisor-socket", type=Path, default=None,
                         help="Opt-in: delegate to an external Switchyard supervisor socket (stateless mode)")
     parser.add_argument("--supervisor-state-dir", type=Path, default=None,
                         help="Opt-in supervisor state directory containing token and heartbeat")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     if args.supervisor_socket is not None:
+        if args.workers is not None or args.workspaces is not None or args.state_db is not None:
+            parser.error(
+                "--supervisor-socket cannot be combined with legacy flags "
+                "(--workers, --workspaces, --state-db)"
+            )
         from .supervisor_mcp import main as supervisor_mcp_main
 
         fwd = ["--supervisor-socket", str(args.supervisor_socket)]
@@ -310,8 +501,11 @@ def main():
             fwd.extend(["--supervisor-state-dir", str(args.supervisor_state_dir)])
         supervisor_mcp_main(fwd)
         return
+    if args.supervisor_state_dir is not None:
+        parser.error("--supervisor-state-dir requires --supervisor-socket")
     if args.workers is None or args.workspaces is None:
         parser.error("--workers and --workspaces are required unless --supervisor-socket is provided")
+    state_db = args.state_db if args.state_db is not None else DEFAULT_STATE_DB
     with args.workspaces.open("rb") as stream:
         data = tomllib.load(stream)
     if set(data) != {"workspaces"} or not isinstance(data["workspaces"], dict):
@@ -321,7 +515,7 @@ def main():
         if not isinstance(value, str) or not Path(value).is_absolute():
             raise ValueError("workspace paths must be absolute")
         roots[name] = Path(value)
-    bridge = DispatchBridge(build_registry_from_config(args.workers), roots, args.state_db)
+    bridge = DispatchBridge(build_registry_from_config(args.workers), roots, state_db)
     try:
         asyncio.run(build_server(bridge).run_stdio_async())
     finally:

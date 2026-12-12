@@ -1,9 +1,34 @@
 """Worker abstraction and mock implementations for Switchyard."""
 
 from abc import ABC, abstractmethod
-from typing import Optional, Set
+import os
+from typing import Any, Optional, Set
 
 from switchyard.models import Cost, Result, Speed, Task
+
+
+def verify_process_group_terminated(process: Any, *, session_isolated: bool) -> bool:
+    """Conservatively verify that a session-isolated worker process group has exited.
+
+    Returns True only on POSIX when ``start_new_session=True`` was used, the
+    direct child has a concrete returncode, and ``os.killpg(pid, 0)`` confirms
+    no processes remain in the group. Descendants that escaped via ``setsid()``
+    or ``setpgid()`` cannot be observed by process-group probing.
+    """
+    if not session_isolated or os.name != "posix":
+        return False
+    pid = getattr(process, "pid", None)
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+        return False
+    if getattr(process, "returncode", None) is None:
+        return False
+    try:
+        os.killpg(pid, 0)
+    except ProcessLookupError:
+        return True
+    except OSError:
+        return False
+    return False
 
 
 class Worker(ABC):
