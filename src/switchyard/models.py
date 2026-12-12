@@ -44,6 +44,7 @@ class Result(BaseModel):
     output: str
     worker_name: str
     success: bool = True
+    termination_verified: bool | None = None
     metadata: dict[str, Any] = Field(default_factory=dict)
 
 

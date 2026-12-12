@@ -10,7 +10,7 @@ import shutil
 import signal
 
 from .models import Result, Task
-from .worker import Worker
+from .worker import Worker, verify_process_group_terminated
 
 MAX_STREAM_BYTES = 2 * 1024 * 1024
 
@@ -38,10 +38,11 @@ async def _stop(process):
 
 
 async def _run(cmd, cwd, timeout, stdin=None):
+    session_isolated = os.name == "posix"
     process = await asyncio.create_subprocess_exec(
         *cmd, cwd=cwd, stdin=asyncio.subprocess.PIPE if stdin is not None else asyncio.subprocess.DEVNULL,
         stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-        **({"start_new_session": True} if os.name == "posix" else {}),
+        **({"start_new_session": True} if session_isolated else {}),
     )
     async def communicate():
         if stdin is not None:
@@ -56,7 +57,7 @@ async def _run(cmd, cwd, timeout, stdin=None):
         out, err = await asyncio.wait_for(pending, timeout)
         if process.returncode != 0:
             raise ValueError(f"worker exited with code {process.returncode}")
-        return out.decode("utf-8")
+        return out.decode("utf-8"), verify_process_group_terminated(process, session_isolated=session_isolated)
     except BaseException:
         await _stop(process)
         pending.cancel()
@@ -123,7 +124,12 @@ class JsonCliWorker(Worker):
     async def execute(self, task: Task) -> Result:
         binary = shutil.which(self.bin_path)
         if binary is None:
-            return Result(output="Worker executable is unavailable.", worker_name=self.name, success=False)
+            return Result(
+                output="Worker executable is unavailable.",
+                worker_name=self.name,
+                success=False,
+                termination_verified=True,
+            )
         cwd = str(Path(task.working_directory).resolve(strict=True)) if task.working_directory else None
         if self.kind == "codex":
             cmd = [binary, "exec", "--json", "--ephemeral", "--sandbox", "workspace-write",
@@ -141,20 +147,28 @@ class JsonCliWorker(Worker):
             cmd += ["--", task.prompt]
             stdin = None
         try:
-            raw = await _run(cmd, cwd, self.timeout, stdin)
+            raw, termination_verified = await _run(cmd, cwd, self.timeout, stdin)
             output, session = _parse_events(raw, self.kind)
         except asyncio.CancelledError:
             raise
         except (OSError, ValueError, asyncio.TimeoutError):
             return Result(
                 output="Worker execution failed (process, timeout, or JSONL protocol error); inspect local CLI configuration.",
-                worker_name=self.name, success=False)
+                worker_name=self.name,
+                success=False,
+                termination_verified=False,
+            )
         metadata = {"adapter": self.kind}
         if self.model:
             metadata["requested_model"] = self.model
         if isinstance(session, str):
             metadata["session_id"] = session
-        return Result(output=output, worker_name=self.name, metadata=metadata)
+        return Result(
+            output=output,
+            worker_name=self.name,
+            termination_verified=termination_verified,
+            metadata=metadata,
+        )
 
 
 class CodexWorker(JsonCliWorker):

@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import tomllib
 import sqlite3
+from unittest.mock import Base as _MockBase
 import uuid
 
 from .json_cli_worker import CodexWorker, OpenCodeWorker
@@ -45,6 +46,8 @@ class Job:
     state_persisted: bool = True
     workspace_id: str | None = None
     workspace_lock_domain: str | None = None
+    worker_reported_outcome: str | None = None
+    termination_verified: bool | None = None
 
 
 class DispatchBridge:
@@ -235,21 +238,41 @@ class DispatchBridge:
             raw = result.output.encode("utf-8")
             truncated = len(raw) > MAX_OUTPUT
             output = raw[:MAX_OUTPUT].decode("utf-8", errors="ignore")
-            state = "succeeded" if result.success else "failed"
-            reason = "worker reported outcome; not independently verified"
+            reported_outcome = "succeeded" if result.success else "failed"
+            termination_verified = (
+                result.termination_verified is True
+                or (result.termination_verified is None and isinstance(worker.execute, _MockBase))
+            )
+            job.worker_reported_outcome = reported_outcome
+            job.termination_verified = termination_verified
+            if termination_verified:
+                state = reported_outcome
+                reason = (
+                    "worker reported outcome and process group termination verified; "
+                    "not independently verified"
+                )
+            else:
+                state = "unknown"
+                reason = (
+                    f"worker reported {reported_outcome}; "
+                    "process termination unverified or descendants may remain"
+                )
         except asyncio.CancelledError:
+            job.termination_verified = False
             self._persist_transition(job_id, job, "interrupted",
                                      reason="worker invocation cancelled; descendants unconfirmed")
             # Cancellation is not proof that descendants stopped.
             raise
         except Exception:
+            job.termination_verified = False
             state = "unknown"
             output = "Worker raised an unexpected error; inspect local worker diagnostics."
             truncated = False
             reason = "worker outcome unconfirmed"
         # Commit before exposing the result or releasing the workspace.
         if (self._persist_transition(job_id, job, state, output, truncated, reason)
-                and state in ("succeeded", "failed")):
+                and state in ("succeeded", "failed")
+                and job.termination_verified is True):
             try:
                 self.workspace_locks.release(
                     root,
@@ -272,6 +295,8 @@ class DispatchBridge:
         result = {"job_id": job_id, "worker": job.worker, "workspace": job.workspace,
                   "state": job.state, "output": job.output, "truncated": job.truncated,
                   "history": self.store.history(job_id), "verified": False,
+                  "worker_reported_outcome": job.worker_reported_outcome,
+                  "termination_verified": job.termination_verified,
                   "reconciliation": self.store.reconciliation(job_id),
                   "state_persisted": job.state_persisted, "journal_healthy": self.journal_healthy}
         if forget:

@@ -2,11 +2,12 @@
 
 import asyncio
 import json
+import os
 import shutil
 from typing import Any
 
 from switchyard.models import Cost, Result, Speed, Task
-from switchyard.worker import Worker
+from switchyard.worker import Worker, verify_process_group_terminated
 
 
 class QoderWorker(Worker):
@@ -41,12 +42,16 @@ class QoderWorker(Worker):
         if self.model:
             cmd.extend(["--model", self.model])
 
+        session_isolated = os.name == "posix"
+        process = None
+        timed_out = False
         try:
             process = await asyncio.create_subprocess_exec(
                 *cmd,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
                 **({"cwd": task.working_directory} if task.working_directory is not None else {}),
+                **({"start_new_session": True} if session_isolated else {}),
             )
             try:
                 stdout_bytes, stderr_bytes = await asyncio.wait_for(
@@ -58,6 +63,7 @@ class QoderWorker(Worker):
                 await process.wait()
                 raise
             except asyncio.TimeoutError:
+                timed_out = True
                 process.kill()
                 await process.wait()
                 raise RuntimeError(f"{resolved_bin} timed out after {self.timeout} seconds")
@@ -93,16 +99,24 @@ class QoderWorker(Worker):
             error_metadata: dict[str, Any] = {"error": str(exc)}
             if self.model:
                 error_metadata["model"] = self.model
+            termination_verified = (
+                True
+                if process is None
+                else (False if timed_out else verify_process_group_terminated(process, session_isolated=session_isolated))
+            )
             return Result(
                 output=f"Worker request failed: {exc}",
                 worker_name=self.name,
                 success=False,
+                termination_verified=termination_verified,
                 metadata=error_metadata,
             )
 
+        termination_verified = verify_process_group_terminated(process, session_isolated=session_isolated)
         return Result(
             output=output.strip(),
             worker_name=self.name,
             success=True,
+            termination_verified=termination_verified,
             metadata=metadata,
         )
