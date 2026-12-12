@@ -401,3 +401,186 @@ async def test_legacy_fail_closed_on_lock_and_journal_errors(tmp_path: Path) -> 
         worker.execute.assert_not_called()
     finally:
         bridge2.close()
+
+
+@pytest.mark.asyncio
+async def test_legacy_surviving_descendant_retains_quarantine_from_supervisor(tmp_path: Path) -> None:
+    """Real legacy subprocess spawning a redirected child keeps quarantine after parent exits."""
+    state_dir = _make_state_dir()
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    (workspace / ".git").mkdir()
+
+    child_pid_file = tmp_path / "descendant.pid"
+    legacy_bin = tmp_path / "fake_agy_descendant.py"
+    legacy_bin.write_text(
+        f"#!{sys.executable}\n"
+        "import json, pathlib, subprocess, sys\n"
+        f"pid_file = pathlib.Path({repr(str(child_pid_file))})\n"
+        "child = subprocess.Popen(\n"
+        "    [sys.executable, '-c', 'import time; time.sleep(30)'],\n"
+        "    stdin=subprocess.DEVNULL,\n"
+        "    stdout=subprocess.DEVNULL,\n"
+        "    stderr=subprocess.DEVNULL,\n"
+        ")\n"
+        "pid_file.write_text(str(child.pid), encoding='utf-8')\n"
+        "print(json.dumps({'response': 'parent-exited-cleanly'}))\n",
+        encoding="utf-8",
+    )
+    os.chmod(legacy_bin, 0o755)
+
+    sup_script = _write_worker_script(tmp_path / "sup_worker.py")
+    workers_toml = _write_workers_toml(tmp_path / "workers.toml", sup_script)
+    cfg = _write_supervisor_cfg(state_dir, workers_toml, {"w1": workspace})
+    proc, client = _start_supervisor(cfg)
+
+    registry = WorkerRegistry()
+    registry.register(AgyWorker("agy", {"coding"}, bin_path=str(legacy_bin)))
+    legacy_db = tmp_path / "legacy.sqlite3"
+    bridge = DispatchBridge(registry, {"w1": workspace}, legacy_db)
+
+    descendant_pid: int | None = None
+    try:
+        sub = await bridge.submit("agy", "w1", "spawn redirected child")
+        job_id = sub["job_id"]
+        await bridge.jobs[job_id].task
+
+        descendant_pid = int(child_pid_file.read_text(encoding="utf-8").strip())
+        res = bridge.result(job_id)
+        assert res["state"] == "unknown"
+        assert res["worker_reported_outcome"] == "succeeded"
+        assert res["termination_verified"] is False
+        assert res["verified"] is False
+        assert workspace.resolve() in bridge.busy
+        assert WorkspaceLockStore().owner(workspace) is not None
+
+        # Production supervisor must be rejected while descendant keeps workspace quarantined.
+        with pytest.raises(ProtocolError) as exc_busy:
+            client.submit("fake-agy", "w1", "blocked by surviving descendant")
+        assert exc_busy.value.code == "workspace_busy"
+    finally:
+        if descendant_pid is not None:
+            try:
+                os.kill(descendant_pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        bridge.close()
+
+    try:
+        rc = reconcile_cli_main(
+            [
+                "--state-db",
+                str(legacy_db),
+                "reconcile",
+                "--job-id",
+                job_id,
+                "--decision",
+                "abandoned",
+                "--evidence",
+                "killed surviving descendant and verified process table empty",
+                "--reason",
+                "operator verified descendant termination",
+                "--confirm-worker-stopped",
+            ]
+        )
+        assert rc == 0
+        assert WorkspaceLockStore().owner(workspace) is None
+        sup_job = client.submit("fake-agy", "w1", "after reconcile")
+        assert client.wait(sup_job["job_id"], timeout=5.0)["state"] == "succeeded"
+    finally:
+        _stop_proc(proc, client)
+        shutil.rmtree(state_dir, ignore_errors=True)
+
+
+@pytest.mark.asyncio
+async def test_legacy_normal_subprocess_completion_verifies_termination_and_releases(tmp_path: Path) -> None:
+    """Real legacy subprocess with no surviving descendants verifies termination and releases lock."""
+    state_dir = _make_state_dir()
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    (workspace / ".git").mkdir()
+
+    legacy_bin = tmp_path / "fake_agy_clean.py"
+    legacy_bin.write_text(
+        f"#!{sys.executable}\n"
+        "import json\n"
+        "print(json.dumps({'response': 'clean-exit'}))\n",
+        encoding="utf-8",
+    )
+    os.chmod(legacy_bin, 0o755)
+
+    sup_script = _write_worker_script(tmp_path / "sup_worker.py")
+    workers_toml = _write_workers_toml(tmp_path / "workers.toml", sup_script)
+    cfg = _write_supervisor_cfg(state_dir, workers_toml, {"w1": workspace})
+    proc, client = _start_supervisor(cfg)
+
+    registry = WorkerRegistry()
+    registry.register(AgyWorker("agy", {"coding"}, bin_path=str(legacy_bin)))
+    bridge = DispatchBridge(registry, {"w1": workspace}, tmp_path / "legacy.sqlite3")
+
+    try:
+        sub = await bridge.submit("agy", "w1", "clean task")
+        job_id = sub["job_id"]
+        await bridge.jobs[job_id].task
+
+        res = bridge.result(job_id)
+        assert res["state"] == "succeeded"
+        assert res["worker_reported_outcome"] == "succeeded"
+        assert res["termination_verified"] is True
+        assert res["verified"] is False
+        assert not bridge.busy
+        assert WorkspaceLockStore().owner(workspace) is None
+
+        sup_job = client.submit("fake-agy", "w1", "after clean legacy exit")
+        assert client.wait(sup_job["job_id"], timeout=5.0)["state"] == "succeeded"
+    finally:
+        bridge.close()
+        _stop_proc(proc, client)
+        shutil.rmtree(state_dir, ignore_errors=True)
+
+
+@pytest.mark.asyncio
+async def test_legacy_subprocess_timeout_retains_quarantine(tmp_path: Path) -> None:
+    """Real legacy subprocess timeout sets termination_verified=False and retains quarantine."""
+    state_dir = _make_state_dir()
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    (workspace / ".git").mkdir()
+
+    legacy_bin = tmp_path / "fake_agy_hang.py"
+    legacy_bin.write_text(
+        f"#!{sys.executable}\n"
+        "import time\n"
+        "time.sleep(30)\n",
+        encoding="utf-8",
+    )
+    os.chmod(legacy_bin, 0o755)
+
+    sup_script = _write_worker_script(tmp_path / "sup_worker.py")
+    workers_toml = _write_workers_toml(tmp_path / "workers.toml", sup_script)
+    cfg = _write_supervisor_cfg(state_dir, workers_toml, {"w1": workspace})
+    proc, client = _start_supervisor(cfg)
+
+    registry = WorkerRegistry()
+    registry.register(AgyWorker("agy", {"coding"}, timeout=0.15, bin_path=str(legacy_bin)))
+    bridge = DispatchBridge(registry, {"w1": workspace}, tmp_path / "legacy.sqlite3")
+
+    try:
+        sub = await bridge.submit("agy", "w1", "hang past timeout")
+        job_id = sub["job_id"]
+        await bridge.jobs[job_id].task
+
+        res = bridge.result(job_id)
+        assert res["state"] == "unknown"
+        assert res["worker_reported_outcome"] == "failed"
+        assert res["termination_verified"] is False
+        assert workspace.resolve() in bridge.busy
+        assert WorkspaceLockStore().owner(workspace) is not None
+
+        with pytest.raises(ProtocolError) as exc_busy:
+            client.submit("fake-agy", "w1", "blocked after legacy timeout")
+        assert exc_busy.value.code == "workspace_busy"
+    finally:
+        bridge.close()
+        _stop_proc(proc, client)
+        shutil.rmtree(state_dir, ignore_errors=True)
