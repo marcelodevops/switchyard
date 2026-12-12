@@ -125,10 +125,24 @@ def _terminate_group(
     verify=None,
     reap=None,
 ) -> bool:
+    if reap is not None:
+        reap()
     if not _group_exists(pgid):
         return True
-    if verify is not None and not verify():
-        return False
+    if verify is not None:
+        verified = False
+        for attempt in range(5):
+            if verify():
+                verified = True
+                break
+            if reap is not None:
+                reap()
+            if not _group_exists(pgid):
+                return True
+            if attempt < 4:
+                time.sleep(0.02)
+        if not verified:
+            return False
     for sig, grace in ((signal.SIGTERM, term_grace), (signal.SIGKILL, kill_grace)):
         try:
             os.killpg(pgid, sig)
@@ -1017,6 +1031,23 @@ class Supervisor:
         finally:
             self._stdin_tasks.pop(job_id, None)
 
+    async def _reap_when_exited(self, job_id: str, popen: subprocess.Popen) -> None:
+        """Non-blocking background reaper for a still-alive direct child; sends no signals."""
+        try:
+            while popen.poll() is None:
+                await asyncio.sleep(0.02)
+        finally:
+            self._monitor_tasks.pop(job_id, None)
+
+    async def _reap_or_track(self, job_id: str, popen: subprocess.Popen) -> None:
+        """Reap an exited direct child now, or track a non-blocking reaper until it exits."""
+        if popen.poll() is not None:
+            await _reap(popen)
+            return
+        self._monitor_tasks[job_id] = asyncio.create_task(
+            self._reap_when_exited(job_id, popen)
+        )
+
     async def _abandon_launch(
         self,
         job_id: str,
@@ -1027,7 +1058,7 @@ class Supervisor:
         verdict: receipt.Verdict,
     ) -> None:
         ident = identity.capture(popen.pid, tag)
-        if ident is not None and await asyncio.to_thread(ident.verify):
+        if ident is not None and await _verify_live_identity(ident):
             gone = await asyncio.to_thread(
                 _terminate_group, popen.pid, verify=ident.verify, reap=popen.poll
             )
@@ -1035,11 +1066,13 @@ class Supervisor:
                 await _reap(popen)
                 status = "the launched group was terminated after a verified identity check"
             else:
+                await self._reap_or_track(job_id, popen)
                 status = "termination of the launched group could not be established"
         elif popen.poll() is not None:
             await _reap(popen)
             status = f"the launched process had already exited with code {popen.returncode}"
         else:
+            await self._reap_or_track(job_id, popen)
             status = "the launched process could not be verified, so no signal was sent"
 
         reason = (
@@ -1406,6 +1439,7 @@ class Supervisor:
                 await _reap(popen)
                 status = "was terminated"
             else:
+                await self._reap_or_track(job_id, popen)
                 status = "termination could not be established"
             raise ProtocolError(
                 "journal_unavailable",
@@ -1429,6 +1463,7 @@ class Supervisor:
                     collector_state=c_rec.get("status"),
                 )
         if (not self.journal_healthy) or (job_id in self.unpersisted_jobs):
+            await self._reap_or_track(job_id, popen)
             raise ProtocolError(
                 "journal_unavailable",
                 f"journal became unhealthy during launch; worker {job_id}"
@@ -1464,6 +1499,7 @@ class Supervisor:
                 await _reap(popen)
                 status = "was terminated"
             else:
+                await self._reap_or_track(job_id, popen)
                 status = "termination could not be established"
             raise ProtocolError(
                 "journal_unavailable",
