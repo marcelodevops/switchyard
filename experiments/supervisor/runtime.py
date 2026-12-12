@@ -64,10 +64,24 @@ def terminate_group(pgid: int, *, term_grace: float = TERM_GRACE_SECONDS,
     Only group members are reachable.  A descendant that called ``setsid``
     escaped the group and is not tracked (documented limitation).
     """
+    if reap is not None:
+        reap()
     if not group_exists(pgid):
         return True
-    if verify is not None and not verify():
-        return False
+    if verify is not None:
+        verified = False
+        for attempt in range(5):
+            if verify():
+                verified = True
+                break
+            if reap is not None:
+                reap()
+            if not group_exists(pgid):
+                return True
+            if attempt < 4:
+                time.sleep(0.02)
+        if not verified:
+            return False
     for sig, grace in ((signal.SIGTERM, term_grace), (signal.SIGKILL, kill_grace)):
         try:
             os.killpg(pgid, sig)

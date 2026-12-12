@@ -688,6 +688,7 @@ class Supervisor:
                 await self._reap(process)
                 status = "was terminated"
             else:
+                await self._reap_or_track(job_id, process)
                 status = "termination could not be established"
             raise ProtocolError(
                 "journal_unavailable",
@@ -705,6 +706,17 @@ class Supervisor:
             await asyncio.wait_for(process.wait(), timeout=TERMINATION_WAIT)
         except Exception:
             pass
+
+    async def _reap_when_exited(self, process) -> None:
+        """Non-blocking background reaper for a still-alive child; sends no signals."""
+        await process.wait()
+
+    async def _reap_or_track(self, job_id: str, process) -> None:
+        """Reap an exited child now, or track a non-blocking reaper until it exits."""
+        if process.poll() is not None:
+            await self._reap(process)
+            return
+        self._track(job_id, asyncio.create_task(self._reap_when_exited(process)))
 
     async def _await_receipt(self, path: Path, *, job_id: str, tag: str,
                             generation: str):
@@ -746,11 +758,13 @@ class Supervisor:
                 await self._reap(process)
                 status = "the launched group was terminated after a verified identity check"
             else:
+                await self._reap_or_track(job_id, process)
                 status = "termination of the launched group could not be established"
         elif process.poll() is not None:
             await self._reap(process)
             status = f"the launched process had already exited with code {process.returncode}"
         else:
+            await self._reap_or_track(job_id, process)
             status = "the launched process could not be verified, so no signal was sent"
         reason = (
             f"launch receipt rejected ({verdict.state}): {verdict.detail};"

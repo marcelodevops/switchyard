@@ -1095,3 +1095,201 @@ def test_operator_checks_journal_health_under_lock_and_rejects_corrupt_journal_w
     )
     assert corrupted.returncode == 2
     assert "unhealthy" in corrupted.stderr
+
+
+def test_submit_running_journal_failure_survives_transient_execve_verify_race(
+    harness_factory, worktrees, monkeypatch
+):
+    """Transient execve() /proc/<pid>/environ misses must not leave the child unkilled/unreaped."""
+    root = worktrees("w1")
+    harness = harness_factory(
+        {"stub": {"argv": stub_argv("--lines", "50", "--interval", "0.1"), "timeout": 30}},
+        {"w1": root},
+    )
+    supervisor = Supervisor(load_config(harness.config_path))
+    supervisor.log_dir.mkdir(parents=True, exist_ok=True)
+    from experiments.supervisor import identity as identity_module
+    from experiments.supervisor import supervisor as supervisor_module
+
+    real_spawn = supervisor_module.spawn
+    spawned: list[int] = []
+
+    async def recording_spawn(*args, **kwargs):
+        process = await real_spawn(*args, **kwargs)
+        spawned.append(process.pid)
+        return process
+
+    real_env_tag = identity_module.environment_tag
+    env_calls = 0
+
+    def flaky_env_tag(pid: int, *args, **kwargs):
+        nonlocal env_calls
+        env_calls += 1
+        if env_calls <= 2:
+            return None
+        return real_env_tag(pid, *args, **kwargs)
+
+    monkeypatch.setattr(supervisor_module, "spawn", recording_spawn)
+    monkeypatch.setattr(identity_module, "environment_tag", flaky_env_tag)
+    try:
+        durable_transition = supervisor.journal.transition
+
+        def failing(job_id, state, **kwargs):
+            if state == "running":
+                raise sqlite3.OperationalError("disk I/O error")
+            return durable_transition(job_id, state, **kwargs)
+
+        monkeypatch.setattr(supervisor.journal, "transition", failing)
+        with pytest.raises(ProtocolError) as excinfo:
+            asyncio.run(supervisor._submit({
+                "worker": "stub", "workspace": "w1", "prompt": "execve race",
+            }))
+        assert excinfo.value.code == "journal_unavailable"
+        assert "was terminated" in excinfo.value.message
+        assert env_calls >= 3
+        assert spawned
+        wait_until(lambda: not group_exists(spawned[0]), timeout=5)
+        assert pid_alive(spawned[0]) is False
+    finally:
+        supervisor.journal.close()
+
+
+def test_submit_running_journal_failure_reaps_exited_zombie_when_terminate_reports_false(
+    harness_factory, worktrees, monkeypatch
+):
+    """An exited child must still be reaped even when terminate_group returns False."""
+    root = worktrees("w1")
+    harness = harness_factory(
+        {"stub": {"argv": stub_argv("--lines", "1", "--interval", "0"), "timeout": 30}},
+        {"w1": root},
+    )
+    supervisor = Supervisor(load_config(harness.config_path))
+    supervisor.log_dir.mkdir(parents=True, exist_ok=True)
+    from experiments.supervisor import supervisor as supervisor_module
+
+    real_spawn = supervisor_module.spawn
+    spawned: list = []
+
+    async def recording_spawn(*args, **kwargs):
+        process = await real_spawn(*args, **kwargs)
+        spawned.append(process)
+        return process
+
+    def kill_without_reap(pgid: int, **_kw) -> bool:
+        os.killpg(pgid, signal.SIGKILL)
+        # Allow the kernel to deliver SIGKILL without reaping so the child is a zombie.
+        time.sleep(0.1)
+        return False
+
+    monkeypatch.setattr(supervisor_module, "spawn", recording_spawn)
+    monkeypatch.setattr(supervisor_module, "terminate_group", kill_without_reap)
+    try:
+        durable_transition = supervisor.journal.transition
+
+        def failing(job_id, state, **kwargs):
+            if state == "running":
+                raise sqlite3.OperationalError("disk I/O error")
+            return durable_transition(job_id, state, **kwargs)
+
+        monkeypatch.setattr(supervisor.journal, "transition", failing)
+        with pytest.raises(ProtocolError) as excinfo:
+            asyncio.run(supervisor._submit({
+                "worker": "stub", "workspace": "w1", "prompt": "zombie reap",
+            }))
+        assert excinfo.value.code == "journal_unavailable"
+        assert "termination could not be established" in excinfo.value.message
+        assert spawned
+        proc = spawned[0]
+        assert proc.returncode is not None
+        assert group_exists(proc.pid) is False
+    finally:
+        supervisor.journal.close()
+
+
+def test_submit_running_journal_failure_reaps_late_exiting_child_without_signal(
+    harness_factory, worktrees, tmp_path, monkeypatch
+):
+    """If termination is unverified and the child is still alive, track a reaper until late exit."""
+    root = worktrees("w1")
+    gate = tmp_path / "exit.gate"
+    script = tmp_path / "gated_worker.py"
+    script.write_text(
+        "import pathlib, sys, time\n"
+        f"gate = pathlib.Path({repr(str(gate))})\n"
+        "while not gate.exists():\n"
+        "    time.sleep(0.02)\n",
+        encoding="utf-8",
+    )
+    harness = harness_factory(
+        {"stub": {"argv": [sys.executable, str(script), "{prompt}"], "timeout": 30}},
+        {"w1": root},
+    )
+    supervisor = Supervisor(load_config(harness.config_path))
+    supervisor.log_dir.mkdir(parents=True, exist_ok=True)
+    from experiments.supervisor import supervisor as supervisor_module
+
+    real_spawn = supervisor_module.spawn
+    spawned: list = []
+
+    async def recording_spawn(*args, **kwargs):
+        process = await real_spawn(*args, **kwargs)
+        spawned.append(process)
+        return process
+
+    signals_sent: list[int] = []
+
+    def unverified_no_signal(pgid: int, **_kw) -> bool:
+        signals_sent.append(pgid)
+        return False
+
+    monkeypatch.setattr(supervisor_module, "spawn", recording_spawn)
+    monkeypatch.setattr(supervisor_module, "terminate_group", unverified_no_signal)
+    durable_transition = supervisor.journal.transition
+
+    def failing(job_id, state, **kwargs):
+        if state == "running":
+            raise sqlite3.OperationalError("disk I/O error")
+        return durable_transition(job_id, state, **kwargs)
+
+    monkeypatch.setattr(supervisor.journal, "transition", failing)
+
+    async def scenario() -> None:
+        with pytest.raises(ProtocolError) as excinfo:
+            await supervisor._submit({
+                "worker": "stub", "workspace": "w1", "prompt": "late exit",
+            })
+        assert excinfo.value.code == "journal_unavailable"
+        assert "termination could not be established" in excinfo.value.message
+        assert len(signals_sent) == 1
+        assert spawned
+        proc = spawned[0]
+        rows = supervisor.journal.visible()
+        job_id = rows[0]["job_id"]
+        assert job_id in supervisor._holders(root)
+        assert pid_alive(proc.pid) is True
+        assert proc.poll() is None
+        assert job_id in supervisor.monitors
+
+        # Let the child exit only after cleanup has returned; no signal or extra submit.
+        gate.write_text("exit-now", encoding="utf-8")
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            if not group_exists(proc.pid) and job_id not in supervisor.monitors:
+                break
+            await asyncio.sleep(0.02)
+        assert proc.returncode == 0
+        assert group_exists(proc.pid) is False
+        assert pid_alive(proc.pid) is False
+        assert job_id not in supervisor.monitors
+        assert job_id in supervisor._holders(root)
+
+    try:
+        asyncio.run(scenario())
+    finally:
+        if spawned and spawned[0].poll() is None:
+            try:
+                os.killpg(spawned[0].pid, signal.SIGKILL)
+                spawned[0].poll()
+            except ProcessLookupError:
+                pass
+        supervisor.journal.close()
