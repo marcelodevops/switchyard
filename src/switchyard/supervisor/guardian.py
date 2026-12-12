@@ -23,20 +23,21 @@ ordering is the design:
    worker log, and watch a close-on-exec exec-status pipe;
 4. decide the **exec** record.  A closed pipe is not proof of anything - a child
    killed between ``fork`` and ``execve`` closes it exactly like ``execve``
-   does - so confirmation needs a witness, and the only two used here come from
-   ``waitpid`` on our own child:
+   does - and neither is a short ``waitpid(WNOHANG)`` loop that sees no exit
+   yet: that only shows the death is not *observable so far*.  The guardian
+   therefore never publishes an exec verdict while the child may still be
+   running; it waits for the real wait status and uses it as the witness:
 
-   * the child is still alive after the pipe closed (only a successful
-     ``execve`` closes it without the process dying), or
-   * the child exited normally with no errno report (the only pre-exec exit
-     path reports an errno first).
+   * a normal exit with no errno report confirms execution, because every
+     pre-exec exit path reports its errno on the pipe first;
+   * a signalled child, or a pipe that never settled, leaves the exec record
+     ``ambiguous``.
 
-   A child that died from a signal in that window, or a pipe that never
-   settled, leaves the exec record ``ambiguous``.  Nothing here guesses.  Note
-   that this deliberately makes "the worker ran and was killed immediately" and
-   "the child died before it ever ran" indistinguishable: no portable
-   parent-side observation separates them, so the termination is preserved and
-   the job is quarantined rather than mislabelled as a success or a failure;
+   So a child killed by a signal - including "the worker ran and was killed
+   immediately" - stays ``unknown``: no portable parent-side observation
+   separates that from "it died before it ever ran", so the termination is
+   preserved on its own record and the job is quarantined rather than
+   mislabelled as a success or a failure;
 5. reap the worker and publish the durable **exit** record: a normal exit with
    its status, or a signal with its number and core-dump flag.  The exit record
    is written even when the exec is ambiguous - the termination really was
@@ -91,13 +92,6 @@ EXIT_EXEC_REFUSED = 127
 #: How long the exec-status pipe may stay open.  ``execve`` and a pre-exec death
 #: both settle it in microseconds; this only bounds a pathological child.
 EXEC_WAIT_SECONDS = 10.0
-#: How long a closed exec pipe is watched for a termination before "the child is
-#: still alive" is used as the witness.  The kernel closes file descriptors
-#: during exit, slightly before the parent can see the death, so an immediate
-#: ``waitpid(WNOHANG)`` can miss a child that is already dying.  This window is
-#: what makes the pre-exec case decidable rather than racy.
-EXEC_SETTLE_SECONDS = 0.05
-_SETTLE_POLL = 0.005
 
 # What the exec-status pipe showed.  Only ``_EXEC_ERRNO`` and
 # ``_EXEC_UNREADABLE`` describe the child's own report; ``_EXEC_EOF`` is just a
@@ -288,32 +282,17 @@ def _await_exec(exec_fd: int, timeout: float) -> tuple[str, int | None]:
         return _EXEC_UNREADABLE, None
 
 
-def _reap(pid: int, *, block: bool) -> int | None:
-    """Wait status of our own child, or None while it is still running."""
-    flags = 0 if block else os.WNOHANG
+def _reap(pid: int) -> int | None:
+    """The real wait status of our own child, or None when it is unreapable."""
     while True:
         try:
-            got, status = os.waitpid(pid, flags)
+            _, status = os.waitpid(pid, 0)
         except InterruptedError:
             continue
         except ChildProcessError:
             # Nothing left to reap: the termination is unwitnessed, not zero.
             return None
-        if got == 0:
-            return None
         return status
-
-
-def _settle(pid: int, timeout: float) -> int | None:
-    """A wait status if the child terminates within ``timeout``, else None."""
-    deadline = time.monotonic() + timeout
-    while True:
-        status = _reap(pid, block=False)
-        if status is not None:
-            return status
-        if time.monotonic() >= deadline:
-            return None
-        time.sleep(_SETTLE_POLL)
 
 
 def _termination(status: int | None) -> dict:
@@ -481,7 +460,7 @@ def run(config: Config, *, preexec: Callable[[], None] | None = None) -> int:
         # never began.  Its exit status is the launcher child's and proves
         # nothing about the job: reap it silently and let the exec record be the
         # terminal evidence.  An exit record here would be a contradiction.
-        _reap(pid, block=True)
+        _reap(pid)
         if observed == _EXEC_ERRNO:
             execve = evidence.EXECVE_REFUSED
             basis = evidence.BASIS_ERRNO_REPORTED
@@ -507,18 +486,19 @@ def run(config: Config, *, preexec: Callable[[], None] | None = None) -> int:
         return EXIT_RECORDED
 
     if observed == _EXEC_EOF:
-        status = _settle(pid, EXEC_SETTLE_SECONDS)
-        if status is None:
-            # Positive proof, not an inference from EOF: a close-on-exec pipe
-            # only closes without killing the process when ``execve`` worked.
-            execve = evidence.EXECVE_CONFIRMED
-            basis = evidence.BASIS_CHILD_ALIVE
-        elif os.WIFEXITED(status):
-            # The only pre-exec exit path reports an errno on the pipe first, so
-            # a normal exit that reported nothing proves the image was entered.
+        # EOF says the pipe closed, nothing more.  A ``WNOHANG`` loop that sees
+        # no exit yet cannot prove success: the child could be pre-exec and
+        # merely dying, with its fds already closed.  Wait for the actual wait
+        # status and let that decide.
+        status = _reap(pid)
+        if status is not None and os.WIFEXITED(status):
+            # The only pre-exec normal exit reports an errno on the pipe first,
+            # so a normal exit that reported nothing proves the image was
+            # entered.
             execve = evidence.EXECVE_CONFIRMED
             basis = evidence.BASIS_CHILD_EXIT
         else:
+            # A signalled (or unreapable) child never proved anything.
             execve = evidence.EXECVE_AMBIGUOUS
             basis = evidence.BASIS_CHILD_SIGNALLED
     else:
@@ -527,9 +507,10 @@ def run(config: Config, *, preexec: Callable[[], None] | None = None) -> int:
         execve = evidence.EXECVE_AMBIGUOUS
         basis = evidence.BASIS_TIMEOUT
         killed_by_guardian = _kill(pid)
+        status = _reap(pid)
 
-    # Publish the exec boundary before waiting, so a reader can see confirmed
-    # execution while the worker still runs.
+    # The wait status is now real.  Publish the exec verdict it supports and the
+    # termination it witnessed as separate records.
     exec_durable = _publish(
         config, evidence.EXEC,
         _exec_payload(
@@ -537,8 +518,6 @@ def run(config: Config, *, preexec: Callable[[], None] | None = None) -> int:
             child_errno=None, worker=worker,
         ),
     )
-    if status is None:
-        status = _reap(pid, block=True)
     # The termination is recorded whatever the exec record says: it was
     # witnessed here, and dropping it would be worse than keeping it
     # unattributed.  Only the resolver decides whether it may name the job.
@@ -609,6 +588,9 @@ def _exit_payload(
         "guardian": guardian,
         "worker": worker,
         "termination": _termination(status),
+        # The exact value ``waitpid`` returned, kept beside its decoding so an
+        # audit never has to reconstruct the raw witness from the verdict.
+        "wait_status": status,
         "worker_log_bytes": _log_bytes(config.worker_log),
         "killed_by_guardian": killed_by_guardian,
     })

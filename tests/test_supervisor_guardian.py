@@ -97,6 +97,18 @@ def _run(tmp_path: Path, spec: dict) -> subprocess.CompletedProcess:
     )
 
 
+def _start(tmp_path: Path, spec: dict) -> subprocess.Popen:
+    """Start one launcher (one guardian) without waiting for it."""
+    script = tmp_path / "launcher.py"
+    script.write_text(LAUNCHER, encoding="utf-8")
+    return subprocess.Popen(
+        [sys.executable, str(script), json.dumps(spec)],
+        cwd=str(tmp_path),
+        env={**os.environ, "PYTHONPATH": str(SRC)},
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+
+
 def _hold(tmp_path: Path, spec: dict) -> subprocess.Popen:
     """Start a launcher that spawns a guardian and then waits to be killed."""
     script = tmp_path / "launcher.py"
@@ -154,7 +166,7 @@ def test_confirmed_execution_and_normal_exit_are_recorded(tmp_path: Path) -> Non
     assert evidence.execution_confirmed is True
     assert evidence.execve == ev.EXECVE_CONFIRMED
     # Confirmation always names its witness; a closed pipe alone is not one.
-    assert evidence.basis in (ev.BASIS_CHILD_ALIVE, ev.BASIS_CHILD_EXIT)
+    assert evidence.basis == ev.BASIS_CHILD_EXIT
     assert evidence.termination == {"outcome": "exited", "exit_code": 0}
     for kind in (ev.LAUNCH, ev.EXEC, ev.EXIT):
         assert evidence.record(kind).ok, evidence.to_dict()
@@ -170,6 +182,50 @@ def test_confirmed_execution_and_normal_exit_are_recorded(tmp_path: Path) -> Non
     assert launch["worker_argv_sha256"] == ev.argv_digest(argv)
     assert exit_record["worker_log_bytes"] > 0
     assert exit_record["killed_by_guardian"] is False
+    # The raw witness is preserved beside its decoding.
+    assert os.WIFEXITED(exit_record["wait_status"])
+    assert os.WEXITSTATUS(exit_record["wait_status"]) == 0
+
+
+def test_a_running_worker_is_incomplete_until_its_wait_status_arrives(
+    tmp_path: Path,
+) -> None:
+    """No status yet is not a witness: EOF alone must not confirm execution."""
+    state_dir = tmp_path / "state"
+    started = tmp_path / "started.marker"
+    release = tmp_path / "release.marker"
+    argv = _worker(
+        "import os, time\n"
+        f"open({str(started)!r}, 'w').close()\n"
+        f"while not os.path.exists({str(release)!r}):\n"
+        "    time.sleep(0.01)\n"
+    )
+    _expectation(state_dir, argv)
+
+    process = _start(tmp_path, _spec(_config(state_dir, argv)))
+    try:
+        _wait_for(started.exists, message="the worker to start")
+        running = ev.inspect(state_dir, JOB)
+        assert running.record(ev.LAUNCH).ok
+        # The child is alive and its exec pipe long closed, but that proves
+        # nothing: the record is not published and the job is still open.
+        assert running.record(ev.EXEC).state == ev.MISSING
+        assert running.outcome == ev.INCOMPLETE
+        assert running.resolved is False
+        release.write_bytes(b"")
+        assert process.wait(timeout=30) == guardian.EXIT_RECORDED
+    finally:
+        if process.poll() is None:  # pragma: no cover - defensive
+            process.kill()
+            process.wait(timeout=10)
+        process.stdout.close()
+        process.stderr.close()
+
+    evidence = ev.inspect(state_dir, JOB)
+    assert evidence.outcome == ev.SUCCEEDED
+    assert evidence.execution_confirmed is True
+    assert evidence.basis == ev.BASIS_CHILD_EXIT
+    assert evidence.termination == {"outcome": "exited", "exit_code": 0}
 
 
 def test_nonzero_exit_is_a_failure_not_a_completion(tmp_path: Path) -> None:
@@ -187,14 +243,17 @@ def test_nonzero_exit_is_a_failure_not_a_completion(tmp_path: Path) -> None:
     assert "exit" in evidence.detail and "7" in evidence.detail
 
 
-def test_signal_termination_is_never_success(tmp_path: Path) -> None:
+def test_signal_termination_stays_unknown_without_a_positive_witness(
+    tmp_path: Path,
+) -> None:
     state_dir = tmp_path / "state"
-    # The worker is observed alive after its exec pipe closed, so its signal is
-    # attributable.  A worker killed in the same instant it execs stays
-    # ambiguous on purpose: that death is indistinguishable from a pre-exec one.
+    marker = tmp_path / "ran.marker"
+    # The worker really ran and then killed itself.  Its death is nevertheless
+    # indistinguishable from a child that died before ``execve``, so the exit
+    # status is preserved and the job stays unknown - never a success.
     argv = _worker(
-        "import os, signal, time\n"
-        "time.sleep(0.3)\n"
+        f"open({str(marker)!r}, 'w').close()\n"
+        "import os, signal\n"
         "os.kill(os.getpid(), signal.SIGTERM)\n"
     )
     _expectation(state_dir, argv)
@@ -202,13 +261,20 @@ def test_signal_termination_is_never_success(tmp_path: Path) -> None:
     completed = _run(tmp_path, _spec(_config(state_dir, argv)))
 
     assert completed.returncode == guardian.EXIT_RECORDED, completed.stderr
+    assert marker.exists(), "the worker command did run"
     evidence = ev.inspect(state_dir, JOB)
-    assert evidence.outcome == ev.SIGNALLED
-    assert evidence.execution_confirmed is True
+    assert evidence.execve == ev.EXECVE_AMBIGUOUS
+    assert evidence.basis == ev.BASIS_CHILD_SIGNALLED
+    assert evidence.execution_confirmed is False
+    assert evidence.outcome == ev.UNKNOWN
+    assert evidence.resolved is False
     assert evidence.termination["outcome"] == "signalled"
     assert evidence.termination["signal"] == signal.SIGTERM
     assert "exit_code" not in evidence.termination
-    assert evidence.record(ev.EXIT).payload["killed_by_guardian"] is False
+    payload = evidence.record(ev.EXIT).payload
+    assert payload["killed_by_guardian"] is False
+    assert os.WIFSIGNALED(payload["wait_status"])
+    assert os.WTERMSIG(payload["wait_status"]) == signal.SIGTERM
 
 
 def test_pre_exec_death_keeps_the_signal_but_confirms_nothing(tmp_path: Path) -> None:
