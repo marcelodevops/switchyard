@@ -238,3 +238,88 @@ def test_abandoned_launch_with_unverified_identity_reaps_late_exiting_child_with
                     pass
         sup.close()
         shutil.rmtree(state_dir, ignore_errors=True)
+
+
+def test_identity_unverified_with_confirmed_receipt_reaps_late_exiting_child_without_signal(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """When receipt passes but live identity fails, send no signal, keep quarantine, and reap late exit."""
+    state_dir = _make_state_dir()
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    (workspace / ".git").mkdir()
+
+    gate = tmp_path / "exit.gate"
+    worker_bin = _make_worker_script(
+        tmp_path / "gated_worker.py",
+        "import pathlib, time\n"
+        f"gate = pathlib.Path({repr(str(gate))})\n"
+        "while not gate.exists():\n"
+        "    time.sleep(0.02)\n",
+    )
+    workers_cfg = _write_workers_toml(tmp_path / "workers.toml", worker_bin)
+    cfg_path = _write_supervisor_toml(state_dir, workspace, workers_cfg)
+    sup = Supervisor(load_config(cfg_path))
+
+    real_popen = subprocess.Popen
+    spawned_workers: list[subprocess.Popen] = []
+
+    def recording_popen(*args, **kwargs):
+        proc = real_popen(*args, **kwargs)
+        cmd = args[0] if args else kwargs.get("args", [])
+        if any("gated_worker" in str(part) for part in cmd):
+            spawned_workers.append(proc)
+        return proc
+
+    real_killpg = os.killpg
+
+    def forbidden_killpg(pgid: int, sig: int):
+        if sig != 0:
+            raise AssertionError("unverified process must never be signalled")
+        return real_killpg(pgid, sig)
+
+    async def fail_live_identity(_ident) -> bool:
+        return False
+
+    monkeypatch.setattr(server_module.subprocess, "Popen", recording_popen)
+    monkeypatch.setattr(server_module, "_verify_live_identity", fail_live_identity)
+    monkeypatch.setattr(server_module.os, "killpg", forbidden_killpg)
+
+    async def scenario() -> None:
+        with pytest.raises(ProtocolError) as excinfo:
+            await sup._submit({"worker": "fake-agy", "workspace": "w1", "prompt": "identity unverified"})
+        assert excinfo.value.code == "identity_unverified"
+        assert len(spawned_workers) == 1
+        proc = spawned_workers[0]
+
+        rows = sup.store.visible()
+        job_id = rows[0]["job_id"]
+        assert rows[0]["state"] == "unknown"
+        assert job_id in sup._holders(workspace)
+        assert proc.poll() is None
+        assert job_id in sup._monitor_tasks
+
+        # Let the child exit only after _submit() returns the error; no signal or new submit.
+        gate.write_text("exit-now", encoding="utf-8")
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            if not server_module._group_exists(proc.pid) and job_id not in sup._monitor_tasks:
+                break
+            await asyncio.sleep(0.02)
+        assert proc.returncode == 0
+        assert server_module._group_exists(proc.pid) is False
+        assert job_id not in sup._monitor_tasks
+        assert job_id in sup._holders(workspace)
+
+    try:
+        asyncio.run(scenario())
+    finally:
+        for proc in spawned_workers:
+            if proc.poll() is None:
+                try:
+                    real_killpg(proc.pid, signal.SIGKILL)
+                    proc.wait(timeout=2)
+                except OSError:
+                    pass
+        sup.close()
+        shutil.rmtree(state_dir, ignore_errors=True)
