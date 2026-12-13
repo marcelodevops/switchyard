@@ -44,7 +44,7 @@ from ..workspace_lock import (
     WorkspaceLockStore,
     canonical_workspace_root,
 )
-from . import collector, identity, receipt
+from . import collector, execution_evidence, guardian, identity, receipt
 from .output_store import (
     DEFAULT_MAX_JOB_BYTES, DEFAULT_MAX_READ_BYTES, DEFAULT_READ_BYTES,
     OutputStorageError, OutputStore, OutputValidationError, validate_job_id,
@@ -296,6 +296,7 @@ class SupervisorConfig:
     max_output_bytes: int = DEFAULT_MAX_JOB_BYTES
     default_read_bytes: int = DEFAULT_READ_BYTES
     max_read_bytes: int = DEFAULT_MAX_READ_BYTES
+    guardian_enabled: bool = False
 
 
 def load_config(path: Path) -> SupervisorConfig:
@@ -340,6 +341,9 @@ def load_config(path: Path) -> SupervisorConfig:
     max_read_bytes = sup.get("max_read_bytes", DEFAULT_MAX_READ_BYTES)
     if type(max_read_bytes) is not int or max_read_bytes < default_read_bytes:
         raise ValueError("max_read_bytes must be >= default_read_bytes")
+    guardian_enabled = sup.get("guardian_enabled", False)
+    if type(guardian_enabled) is not bool:
+        raise ValueError("guardian_enabled must be a boolean")
     raw_workspaces = data.get("workspaces", {})
     if not isinstance(raw_workspaces, dict) or not raw_workspaces:
         raise ValueError("at least one workspace must be configured")
@@ -365,6 +369,7 @@ def load_config(path: Path) -> SupervisorConfig:
         max_output_bytes=max_output_bytes,
         default_read_bytes=default_read_bytes,
         max_read_bytes=max_read_bytes,
+        guardian_enabled=guardian_enabled,
     )
 
 
@@ -1341,6 +1346,21 @@ class Supervisor:
                 " (workspace quarantined)",
             )
 
+        if self.config.guardian_enabled:
+            return await self._submit_guardian(
+                job_id=job_id,
+                root=root,
+                cmd=cmd,
+                env=env,
+                stdin_bytes=stdin_bytes,
+                prep=prep,
+                collector_proc=collector_proc,
+                collector_pid=collector_pid,
+                collector_start=collector_start,
+                write_fd=write_fd,
+                refuse_before_spawn=_refuse_before_spawn,
+            )
+
         try:
             popen = subprocess.Popen(
                 [*receipt.launcher_argv(), *cmd],
@@ -1520,6 +1540,319 @@ class Supervisor:
             "collector_pid": collector_pid,
         }
 
+    async def _submit_guardian(
+        self,
+        *,
+        job_id: str,
+        root: Path,
+        cmd: list[str],
+        env: dict[str, str],
+        stdin_bytes: bytes | None,
+        prep: dict,
+        collector_proc: subprocess.Popen,
+        collector_pid: int,
+        collector_start: str,
+        write_fd: int,
+        refuse_before_spawn,
+    ) -> dict:
+        try:
+            execution_evidence.write_expectation(
+                self.config.state_dir,
+                job_id=job_id,
+                launch_tag=prep["launch_tag"],
+                launch_generation=prep["launch_generation"],
+                worker_argv=cmd,
+            )
+        except (OSError, execution_evidence.EvidenceError) as exc:
+            self._persist_transition(
+                job_id,
+                "unknown",
+                "",
+                False,
+                f"failed to persist guardian launch expectation: {exc}; worker not launched",
+                collector_pid=collector_pid,
+                collector_start=collector_start,
+                collector_state="ready",
+            )
+            await refuse_before_spawn(
+                "evidence_unavailable",
+                f"failed to persist launch expectation for {job_id}: {exc};"
+                " worker not launched (workspace quarantined)",
+            )
+
+        g_config = guardian.Config(
+            state_dir=self.config.state_dir,
+            job_id=job_id,
+            launch_tag=prep["launch_tag"],
+            launch_generation=prep["launch_generation"],
+            worker_log=None,
+            worker_argv=tuple(cmd),
+        )
+        try:
+            popen = guardian.spawn(
+                g_config,
+                worker_stdout=write_fd,
+                cwd=root,
+                stdin=subprocess.PIPE if stdin_bytes is not None else subprocess.DEVNULL,
+                env=env,
+            )
+        except (OSError, ValueError) as exc:
+            if self._persist_transition(
+                job_id,
+                "failed",
+                "",
+                False,
+                f"execution guardian failed to start: {exc}",
+                collector_pid=collector_pid,
+                collector_start=collector_start,
+                collector_state="ready",
+            ):
+                self._release(root, job_id)
+            raise ProtocolError("spawn_failed", f"execution guardian could not be started: {exc}") from exc
+        finally:
+            os.close(write_fd)
+
+        if stdin_bytes is not None and popen.stdin is not None:
+            self._stdin_tasks[job_id] = asyncio.create_task(
+                self._deliver_stdin(job_id, popen.stdin, stdin_bytes)
+            )
+
+        if (not self.journal_healthy) or (job_id in self.unpersisted_jobs):
+            self.unpersisted_jobs.add(job_id)
+            await self._reap_or_track(job_id, popen)
+            raise ProtocolError(
+                "journal_unavailable",
+                f"journal became unhealthy during guardian launch; worker {job_id}"
+                " termination unverified and its launch state is unknown (workspace quarantined)",
+            )
+
+        if not self._persist_transition(
+            job_id,
+            "running",
+            "",
+            False,
+            "launched via execution guardian; expectation recorded before spawn",
+            collector_pid=collector_pid,
+            collector_start=collector_start,
+            collector_state="ready",
+        ):
+            await self._reap_or_track(job_id, popen)
+            raise ProtocolError(
+                "journal_unavailable",
+                f"journal write failed after guardian launch; worker {job_id}"
+                " termination unverified and its launch state is unknown (workspace quarantined)",
+            )
+
+        monitor_task = asyncio.create_task(
+            self._monitor_guardian(job_id, root, popen, collector_proc)
+        )
+        self._monitor_tasks[job_id] = monitor_task
+        return {
+            "job_id": job_id,
+            "state": "running",
+            "created": True,
+            "replayed": False,
+            "collector_pid": collector_pid,
+            "guardian_pid": popen.pid,
+        }
+
+    async def _await_exit_and_collector(
+        self,
+        job_id: str,
+        popen: subprocess.Popen,
+        collector_proc: subprocess.Popen,
+        *,
+        subject: str,
+    ) -> tuple[int, dict, str | None] | None:
+        collector_death_handled = False
+        while True:
+            exit_code = popen.poll()
+            if exit_code is not None:
+                break
+            if not collector_death_handled:
+                c_exit = collector_proc.poll()
+                if c_exit is not None:
+                    c_rec = collector.read_collector_record(
+                        self.output_store.output_dir, job_id, require_confirmed=True
+                    )
+                    c_status = (c_rec or {}).get("status")
+                    try:
+                        meta_now = await asyncio.to_thread(self.output_store.metadata, job_id)
+                    except OutputStorageError:
+                        meta_now = None
+                    if (
+                        c_exit != collector.EXIT_OK
+                        or c_status != "exited_ok"
+                        or meta_now is None
+                        or not meta_now["finalized"]
+                    ):
+                        collector_death_handled = True
+                        self.output_healthy = False
+                        self._output_failures.add(job_id)
+                        current = self.store.get(job_id)
+                        if current is None or current["state"] not in UNRESOLVED_STATES:
+                            self._persist_transition(
+                                job_id,
+                                "unknown",
+                                "",
+                                False,
+                                f"output collector died unexpectedly (code {c_exit}) while"
+                                f" {subject} was active; output incomplete and workspace quarantined",
+                                collector_state=(
+                                    c_status
+                                    if c_status in ("storage_failed", "failed")
+                                    else "dead"
+                                ),
+                            )
+            await asyncio.sleep(0.02)
+
+        collector_deadline = time.monotonic() + 2.0
+        while collector_proc.poll() is None and time.monotonic() < collector_deadline:
+            await asyncio.sleep(0.02)
+
+        if _group_exists(popen.pid):
+            # Descendants remain active in the process group: do NOT finalize
+            # output and do NOT release workspace quarantine.
+            self._persist_transition(
+                job_id,
+                "orphaned",
+                "",
+                False,
+                f"{subject} exited with code {exit_code} while descendants remain"
+                " active in its process group; workspace quarantined, not replayed",
+                exit_code=exit_code,
+            )
+            return None
+
+        if collector_proc.poll() is None:
+            current = self.store.get(job_id)
+            if current is None or current["state"] not in UNRESOLVED_STATES:
+                self._persist_transition(
+                    job_id,
+                    "unknown",
+                    "",
+                    False,
+                    f"{subject} exited while output collector had not yet observed EOF;"
+                    " output not finalized and workspace quarantined",
+                    exit_code=exit_code,
+                )
+            return None
+
+        c_rec = collector.read_collector_record(self.output_store.output_dir, job_id)
+        c_status = (c_rec or {}).get("status")
+        try:
+            meta = await asyncio.to_thread(self.output_store.metadata, job_id)
+        except OutputStorageError:
+            meta = None
+
+        if (
+            collector_proc.returncode != collector.EXIT_OK
+            or (c_status is not None and c_status != "exited_ok")
+            or meta is None
+            or not meta["finalized"]
+        ):
+            self.output_healthy = False
+            self._output_failures.add(job_id)
+            current = self.store.get(job_id)
+            if current is None or current["state"] not in UNRESOLVED_STATES:
+                self._persist_transition(
+                    job_id,
+                    "unknown",
+                    "",
+                    False,
+                    f"output collector failed or output incomplete ({c_status or collector_proc.returncode});"
+                    " worker outcome unconfirmed",
+                    exit_code=exit_code,
+                    collector_state=c_status or "failed",
+                )
+            return None
+        return exit_code, meta, c_status
+
+    async def _monitor_guardian(
+        self,
+        job_id: str,
+        root: Path,
+        popen: subprocess.Popen,
+        collector_proc: subprocess.Popen,
+    ) -> None:
+        try:
+            awaited = await self._await_exit_and_collector(
+                job_id, popen, collector_proc, subject="guardian"
+            )
+            if awaited is None:
+                return
+            _guardian_exit, meta, _c_status = awaited
+
+            ev = await asyncio.to_thread(
+                execution_evidence.inspect, self.config.state_dir, job_id
+            )
+            if not ev.resolved or (
+                ev.outcome == execution_evidence.SUCCEEDED and not ev.execution_confirmed
+            ):
+                current = self.store.get(job_id)
+                if current is None or current["state"] not in UNRESOLVED_STATES:
+                    self._persist_transition(
+                        job_id,
+                        "unknown",
+                        "",
+                        bool(meta["truncated"]),
+                        f"guardian execution evidence insufficient ({ev.outcome}): {ev.detail};"
+                        " workspace quarantined, not replayed",
+                        collector_state="exited_ok",
+                    )
+                return
+
+            current = self.store.get(job_id)
+            if current is not None and current["state"] in UNRESOLVED_STATES:
+                return
+
+            if ev.outcome == execution_evidence.SUCCEEDED:
+                state = "succeeded"
+                exit_code = (
+                    ev.termination.get("exit_code")
+                    if isinstance(ev.termination, dict)
+                    else 0
+                )
+                reason = (
+                    f"execution evidence confirmed worker success ({ev.detail});"
+                    " output is an unverified worker report"
+                )
+            else:
+                state = "failed"
+                exit_code = (
+                    ev.termination.get("exit_code")
+                    if isinstance(ev.termination, dict)
+                    else None
+                )
+                reason = (
+                    f"execution evidence recorded {ev.outcome} ({ev.detail});"
+                    " output is an unverified worker report"
+                )
+
+            if not self._persist_transition(
+                job_id,
+                state,
+                "",
+                bool(meta["truncated"]),
+                reason,
+                exit_code=exit_code,
+                collector_state="exited_ok",
+            ):
+                return
+            self._release(root, job_id)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            self._persist_transition(
+                job_id,
+                "unknown",
+                "",
+                False,
+                "supervisor failed while monitoring guardian",
+            )
+        finally:
+            self._monitor_tasks.pop(job_id, None)
+
     async def _monitor(
         self,
         job_id: str,
@@ -1529,108 +1862,12 @@ class Supervisor:
         collector_proc: subprocess.Popen,
     ) -> None:
         try:
-            collector_death_handled = False
-            while True:
-                exit_code = popen.poll()
-                if exit_code is not None:
-                    break
-                if not collector_death_handled:
-                    c_exit = collector_proc.poll()
-                    if c_exit is not None:
-                        c_rec = collector.read_collector_record(
-                            self.output_store.output_dir, job_id, require_confirmed=True
-                        )
-                        c_status = (c_rec or {}).get("status")
-                        try:
-                            meta_now = await asyncio.to_thread(self.output_store.metadata, job_id)
-                        except OutputStorageError:
-                            meta_now = None
-                        if (
-                            c_exit != collector.EXIT_OK
-                            or c_status != "exited_ok"
-                            or meta_now is None
-                            or not meta_now["finalized"]
-                        ):
-                            collector_death_handled = True
-                            self.output_healthy = False
-                            self._output_failures.add(job_id)
-                            current = self.store.get(job_id)
-                            if current is None or current["state"] not in UNRESOLVED_STATES:
-                                self._persist_transition(
-                                    job_id,
-                                    "unknown",
-                                    "",
-                                    False,
-                                    f"output collector died unexpectedly (code {c_exit}) while"
-                                    " worker was active; output incomplete and workspace quarantined",
-                                    collector_state=(
-                                        c_status
-                                        if c_status in ("storage_failed", "failed")
-                                        else "dead"
-                                    ),
-                                )
-                await asyncio.sleep(0.02)
-
-            collector_deadline = time.monotonic() + 2.0
-            while collector_proc.poll() is None and time.monotonic() < collector_deadline:
-                await asyncio.sleep(0.02)
-
-            if _group_exists(popen.pid):
-                # Descendants remain active in the process group: do NOT finalize
-                # output and do NOT release workspace quarantine.
-                self._persist_transition(
-                    job_id,
-                    "orphaned",
-                    "",
-                    False,
-                    f"worker exited with code {exit_code} while descendants remain"
-                    " active in its process group; workspace quarantined, not replayed",
-                    exit_code=exit_code,
-                )
+            awaited = await self._await_exit_and_collector(
+                job_id, popen, collector_proc, subject="worker"
+            )
+            if awaited is None:
                 return
-
-            if collector_proc.poll() is None:
-                current = self.store.get(job_id)
-                if current is None or current["state"] not in UNRESOLVED_STATES:
-                    self._persist_transition(
-                        job_id,
-                        "unknown",
-                        "",
-                        False,
-                        "worker exited while output collector had not yet observed EOF;"
-                        " output not finalized and workspace quarantined",
-                        exit_code=exit_code,
-                    )
-                return
-
-            c_rec = collector.read_collector_record(self.output_store.output_dir, job_id)
-            c_status = (c_rec or {}).get("status")
-            try:
-                meta = await asyncio.to_thread(self.output_store.metadata, job_id)
-            except OutputStorageError:
-                meta = None
-
-            if (
-                collector_proc.returncode != collector.EXIT_OK
-                or (c_status is not None and c_status != "exited_ok")
-                or meta is None
-                or not meta["finalized"]
-            ):
-                self.output_healthy = False
-                self._output_failures.add(job_id)
-                current = self.store.get(job_id)
-                if current is None or current["state"] not in UNRESOLVED_STATES:
-                    self._persist_transition(
-                        job_id,
-                        "unknown",
-                        "",
-                        False,
-                        f"output collector failed or output incomplete ({c_status or collector_proc.returncode});"
-                        " worker outcome unconfirmed",
-                        exit_code=exit_code,
-                        collector_state=c_status or "failed",
-                    )
-                return
+            exit_code, meta, _c_status = awaited
 
             current = self.store.get(job_id)
             if current is not None and current["state"] in UNRESOLVED_STATES:
