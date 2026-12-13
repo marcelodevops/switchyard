@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -247,6 +248,60 @@ def test_guardian_refuses_spawn_when_expectation_write_fails(tmp_path: Path, mon
         shutil.rmtree(state_dir, ignore_errors=True)
 
 
+def test_guardian_retains_quarantine_when_worker_descendant_closes_output_and_stays_alive(
+    tmp_path: Path,
+) -> None:
+    """If worker exits 0 with a surviving descendant that closed output, retain quarantine."""
+    state_dir = _make_state_dir()
+    workspace = (tmp_path / "ws").resolve()
+    workspace.mkdir()
+    (workspace / ".git").mkdir()
+
+    descendant_pid_file = tmp_path / "descendant.pid"
+    worker_bin = _make_worker_script(
+        tmp_path / "agy_descendant.py",
+        "import json, pathlib, subprocess, sys\n"
+        f"pid_file = pathlib.Path({repr(str(descendant_pid_file))})\n"
+        "child = subprocess.Popen(\n"
+        "    [sys.executable, '-c', 'import time; time.sleep(30)'],\n"
+        "    stdin=subprocess.DEVNULL,\n"
+        "    stdout=subprocess.DEVNULL,\n"
+        "    stderr=subprocess.DEVNULL,\n"
+        ")\n"
+        "pid_file.write_text(str(child.pid), encoding='utf-8')\n"
+        "print(json.dumps({'response': 'worker-exited-0'}), flush=True)\n",
+    )
+    workers_cfg = _write_workers_toml(tmp_path / "workers.toml", worker_bin, kind="agy")
+    cfg_path = _write_supervisor_toml(state_dir, workspace, workers_cfg, guardian_enabled=True)
+
+    descendant_pid: int | None = None
+    try:
+        proc, client = _start_supervisor_proc(cfg_path, state_dir)
+        try:
+            sub = client.submit("fake-worker", "w1", "spawn surviving descendant")
+            job_id = sub["job_id"]
+
+            res = client.wait(job_id, timeout_seconds=10.0)
+            descendant_pid = int(descendant_pid_file.read_text(encoding="utf-8").strip())
+            assert res["state"] == "orphaned"
+            assert res["verified"] is False
+            assert res["quarantined"] is True
+            assert WorkspaceLockStore().owner(workspace) is not None
+
+            with pytest.raises(Exception) as exc_busy:
+                client.submit("fake-worker", "w1", "competing submission")
+            assert "workspace_busy" in str(exc_busy.value) or getattr(exc_busy.value, "code", None) == "workspace_busy"
+        finally:
+            _stop_proc(proc, client)
+    finally:
+        if descendant_pid is not None:
+            try:
+                os.kill(descendant_pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        shutil.rmtree(state_dir, ignore_errors=True)
+
+
 def test_guardian_opt_in_end_to_end_completion_via_real_supervisor(tmp_path: Path) -> None:
     """Opt-in guardian_enabled = true completes end-to-end through real Supervisor UDS server."""
     state_dir = _make_state_dir()
@@ -327,4 +382,58 @@ def test_guardian_exit_and_collector_eof_alone_do_not_establish_success(
         asyncio.run(scenario())
     finally:
         sup.close()
+        shutil.rmtree(state_dir, ignore_errors=True)
+
+
+def test_guardian_retains_quarantine_when_worker_descendant_closes_output_and_stays_alive(
+    tmp_path: Path,
+) -> None:
+    """If worker exits 0 with a surviving descendant that closed output, retain quarantine."""
+    state_dir = _make_state_dir()
+    workspace = (tmp_path / "ws").resolve()
+    workspace.mkdir()
+    (workspace / ".git").mkdir()
+
+    descendant_pid_file = tmp_path / "descendant.pid"
+    worker_bin = _make_worker_script(
+        tmp_path / "agy_descendant.py",
+        "import json, pathlib, subprocess, sys\n"
+        f"pid_file = pathlib.Path({repr(str(descendant_pid_file))})\n"
+        "child = subprocess.Popen(\n"
+        "    [sys.executable, '-c', 'import time; time.sleep(30)'],\n"
+        "    stdin=subprocess.DEVNULL,\n"
+        "    stdout=subprocess.DEVNULL,\n"
+        "    stderr=subprocess.DEVNULL,\n"
+        ")\n"
+        "pid_file.write_text(str(child.pid), encoding='utf-8')\n"
+        "print(json.dumps({'response': 'worker-exited-0'}), flush=True)\n",
+    )
+    workers_cfg = _write_workers_toml(tmp_path / "workers.toml", worker_bin, kind="agy")
+    cfg_path = _write_supervisor_toml(state_dir, workspace, workers_cfg, guardian_enabled=True)
+
+    descendant_pid: int | None = None
+    try:
+        proc, client = _start_supervisor_proc(cfg_path, state_dir)
+        try:
+            sub = client.submit("fake-worker", "w1", "spawn surviving descendant")
+            job_id = sub["job_id"]
+
+            res = client.wait(job_id, timeout_seconds=10.0)
+            descendant_pid = int(descendant_pid_file.read_text(encoding="utf-8").strip())
+            assert res["state"] == "orphaned"
+            assert res["verified"] is False
+            assert res["quarantined"] is True
+            assert WorkspaceLockStore().owner(workspace) is not None
+
+            with pytest.raises(Exception) as exc_busy:
+                client.submit("fake-worker", "w1", "competing submission")
+            assert "workspace_busy" in str(exc_busy.value) or getattr(exc_busy.value, "code", None) == "workspace_busy"
+        finally:
+            _stop_proc(proc, client)
+    finally:
+        if descendant_pid is not None:
+            try:
+                os.kill(descendant_pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
         shutil.rmtree(state_dir, ignore_errors=True)
