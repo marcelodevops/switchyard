@@ -521,8 +521,15 @@ def write_record(path: Path, payload: dict) -> dict:
 
 
 def _read_regular_bytes(path: Path) -> bytes:
-    """Read at most ``MAX_BYTES`` + 1 from a regular file, refusing symlinks."""
-    fd = os.open(path, os.O_RDONLY | _O_NOFOLLOW)
+    """Read at most ``MAX_BYTES`` + 1 from a regular file, refusing symlinks.
+
+    ``O_NONBLOCK`` bounds the *open*, not the read: a record path replaced by a
+    FIFO would otherwise block the reader forever waiting for a writer that
+    evidence never has.  With it, the open returns at once and the type check
+    below still runs before a single byte is read, so a non-regular file is
+    refused instead of being drained.
+    """
+    fd = os.open(path, os.O_RDONLY | _O_NOFOLLOW | os.O_NONBLOCK)
     try:
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode):
