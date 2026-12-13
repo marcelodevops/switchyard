@@ -1806,6 +1806,43 @@ class Supervisor:
             if current is not None and current["state"] in UNRESOLVED_STATES:
                 return
 
+            if ev.outcome in (
+                execution_evidence.SUCCEEDED,
+                execution_evidence.FAILED,
+                execution_evidence.SIGNALLED,
+            ):
+                exit_rec = ev.record(execution_evidence.EXIT)
+                worker_ident = (exit_rec.payload or {}).get("worker") if exit_rec.ok else None
+                worker_pid = worker_ident.get("pid") if isinstance(worker_ident, dict) else None
+                if not isinstance(worker_pid, int) or isinstance(worker_pid, bool) or worker_pid <= 0:
+                    self._persist_transition(
+                        job_id,
+                        "unknown",
+                        "",
+                        bool(meta["truncated"]),
+                        "worker process group could not be identified from execution evidence;"
+                        " workspace quarantined, not replayed",
+                        collector_state="exited_ok",
+                    )
+                    return
+                if _group_exists(worker_pid):
+                    exit_code = (
+                        ev.termination.get("exit_code")
+                        if isinstance(ev.termination, dict)
+                        else None
+                    )
+                    self._persist_transition(
+                        job_id,
+                        "orphaned",
+                        "",
+                        bool(meta["truncated"]),
+                        f"worker exited ({ev.outcome}) while descendants remain active in its"
+                        f" process group {worker_pid}; workspace quarantined, not replayed",
+                        exit_code=exit_code,
+                        collector_state="exited_ok",
+                    )
+                    return
+
             if ev.outcome == execution_evidence.SUCCEEDED:
                 state = "succeeded"
                 exit_code = (
