@@ -110,7 +110,7 @@ class Config:
     job_id: str
     launch_tag: str
     launch_generation: str
-    worker_log: Path
+    worker_log: Path | None
     worker_argv: tuple[str, ...]
 
 
@@ -127,29 +127,43 @@ def guardian_argv(config: Config) -> list[str]:
         "--job-id", config.job_id,
         "--launch-tag", config.launch_tag,
         "--launch-generation", config.launch_generation,
-        "--worker-log", str(Path(config.worker_log)),
     ]
+    if config.worker_log is None:
+        argv.append("--worker-stdout")
+    else:
+        argv.extend(("--worker-log", str(config.worker_log)))
     if config.worker_argv:
         argv.append("--")
         argv.extend(config.worker_argv)
     return argv
 
 
-def spawn(config: Config) -> subprocess.Popen:
-    """Start one guardian in a new session, nobody's child to wait on.
+def spawn(
+    config: Config,
+    *,
+    worker_stdout: int | None = None,
+    cwd: Path | None = None,
+    stdin: int = subprocess.DEVNULL,
+    env: dict[str, str] | None = None,
+) -> subprocess.Popen:
+    """Start a guardian in a new session with optional worker I/O routing.
 
     The caller keeps no authority over the worker: this process, not the
     supervisor, is the worker's parent from here on.  ``start_new_session`` is
-    what makes a supervisor ``SIGKILL`` irrelevant to the job.
+    what makes a supervisor ``SIGKILL`` irrelevant to the job. The caller
+    retains ownership of any descriptors it passes.
     """
+    if (config.worker_log is None) != (worker_stdout is not None):
+        raise ValueError("choose a worker log or a worker stdout descriptor")
     log_path = guardian_log_path(config.state_dir, config.job_id)
     log_path.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
     with log_path.open("ab") as handle:
         return subprocess.Popen(
             guardian_argv(config),
-            cwd=str(Path(config.state_dir)),
-            stdin=subprocess.DEVNULL,
-            stdout=handle,
+            cwd=config.state_dir if cwd is None else cwd,
+            stdin=stdin,
+            stdout=handle if worker_stdout is None else worker_stdout,
+            env=env,
             stderr=handle,
             start_new_session=True,
             close_fds=True,
@@ -391,7 +405,7 @@ def run(config: Config, *, preexec: Callable[[], None] | None = None) -> int:
     launch.update({
         "guardian": guardian,
         "worker_argv_sha256": digest,
-        "worker_log": str(config.worker_log),
+        "worker_log": str(config.worker_log) if config.worker_log is not None else None,
     })
     try:
         evidence.write_record(
@@ -415,16 +429,21 @@ def run(config: Config, *, preexec: Callable[[], None] | None = None) -> int:
         return EXIT_REFUSED
 
     try:
-        config.worker_log.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
-        log_fd = os.open(
-            config.worker_log,
-            os.O_CREAT | os.O_WRONLY | os.O_APPEND
-            | getattr(os, "O_CLOEXEC", 0),
-            0o600,
-        )
+        if config.worker_log is None:
+            log_fd = os.dup(1)
+            # The guardian must not hold an extra writer on the collector pipe.
+            os.dup2(2, 1)
+        else:
+            config.worker_log.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+            log_fd = os.open(
+                config.worker_log,
+                os.O_CREAT | os.O_WRONLY | os.O_APPEND
+                | getattr(os, "O_CLOEXEC", 0),
+                0o600,
+            )
     except OSError as exc:
         print(
-            f"guardian refused: the worker log is unusable: {exc}",
+            f"guardian refused: the worker output is unusable: {exc}",
             file=sys.stderr, flush=True,
         )
         return EXIT_REFUSED
@@ -448,6 +467,8 @@ def run(config: Config, *, preexec: Callable[[], None] | None = None) -> int:
         os._exit(EXIT_EXEC_REFUSED)  # pragma: no cover
     os.close(exec_w)
     os.close(log_fd)
+    if config.worker_log is None:
+        os.close(0)
 
     observed, child_errno = _await_exec(exec_r, EXEC_WAIT_SECONDS)
     os.close(exec_r)
@@ -591,7 +612,9 @@ def _exit_payload(
         # The exact value ``waitpid`` returned, kept beside its decoding so an
         # audit never has to reconstruct the raw witness from the verdict.
         "wait_status": status,
-        "worker_log_bytes": _log_bytes(config.worker_log),
+        "worker_log_bytes": (
+            _log_bytes(config.worker_log) if config.worker_log is not None else None
+        ),
         "killed_by_guardian": killed_by_guardian,
     })
     return payload
@@ -606,7 +629,9 @@ def _config_from_args(argv: list[str]) -> Config:
     parser.add_argument("--job-id", required=True)
     parser.add_argument("--launch-tag", required=True)
     parser.add_argument("--launch-generation", required=True)
-    parser.add_argument("--worker-log", required=True)
+    output = parser.add_mutually_exclusive_group(required=True)
+    output.add_argument("--worker-log", type=Path)
+    output.add_argument("--worker-stdout", action="store_true")
     parser.add_argument(
         "worker", nargs=argparse.REMAINDER,
         help="worker command, after --",
@@ -620,7 +645,7 @@ def _config_from_args(argv: list[str]) -> Config:
         job_id=args.job_id,
         launch_tag=args.launch_tag,
         launch_generation=args.launch_generation,
-        worker_log=Path(args.worker_log),
+        worker_log=args.worker_log,
         worker_argv=tuple(worker),
     )
 

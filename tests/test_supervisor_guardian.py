@@ -460,3 +460,52 @@ def test_invalid_job_id_and_empty_argv_are_refused(tmp_path: Path) -> None:
     assert "cannot name" in bad_job.stderr
     assert no_argv.returncode == guardian.EXIT_REFUSED, no_argv.stderr
     assert ev.inspect(state_dir, JOB).outcome == ev.INCOMPLETE
+
+
+def test_guardian_pipe_preserves_workspace_stdin_and_exit_evidence(tmp_path):
+    from switchyard.supervisor import collector
+    from switchyard.supervisor.output_store import OutputStore
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    argv = _worker(
+        "import os, sys; "
+        "print(os.getcwd(), os.environ['GUARDIAN_TEST_TAG'], sys.stdin.read().strip()); "
+        "print('worker stderr', file=sys.stderr)"
+    )
+    _expectation(tmp_path, argv)
+    config = guardian.Config(tmp_path, JOB, TAG, GENERATION, None, tuple(argv))
+    output = OutputStore(tmp_path / "output")
+    read_fd, write_fd = os.pipe()
+    try:
+        consumer = subprocess.Popen(
+            collector.collector_argv(output.output_dir, JOB, 4096),
+            stdin=read_fd,
+        )
+        try:
+            process = guardian.spawn(
+                config, worker_stdout=write_fd, cwd=workspace,
+                stdin=subprocess.PIPE, env={**os.environ, "GUARDIAN_TEST_TAG": "bound"},
+            )
+        finally:
+            os.close(write_fd)
+            write_fd = None
+    finally:
+        os.close(read_fd)
+        if write_fd is not None:
+            os.close(write_fd)
+
+    try:
+        process.communicate(b"worker input\n", timeout=10)
+        assert process.returncode == 0
+        assert consumer.wait(timeout=10) == 0
+        assert ev.inspect(tmp_path, JOB).outcome == "succeeded"
+        chunk = output.read(JOB)
+        assert chunk.finalized
+        assert f"{workspace} bound worker input" in chunk.text
+        assert "worker stderr" in chunk.text
+    finally:
+        for child in (process, consumer):
+            if child.poll() is None:
+                child.kill()
+                child.wait(timeout=5)
