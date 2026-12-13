@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import threading
 import time
 from unittest.mock import patch
 
@@ -286,6 +287,46 @@ def test_sealed_read_only_evidence_stays_readable(tmp_path: Path) -> None:
     # that never had one.
     assert not list(evidence_dir.glob(".*.lock"))
     assert not list(expectations_dir.glob(".*.lock"))
+
+
+def _read_within(seconds: float, read):
+    """Run ``read`` and fail, rather than hang, if it takes too long.
+
+    Reading evidence is bounded by construction, but a regression in that bound
+    would block the whole suite.  The reader runs on a daemon thread so an
+    assertion failure still lets the test process exit.
+    """
+    verdicts: list = []
+    reader = threading.Thread(target=lambda: verdicts.append(read()))
+    reader.daemon = True
+    reader.start()
+    reader.join(timeout=seconds)
+    assert not reader.is_alive(), f"the read did not finish within {seconds}s"
+    return verdicts[0]
+
+
+def test_reader_refuses_writer_less_fifos_without_blocking(tmp_path: Path) -> None:
+    _expectation(tmp_path)
+    path = ev.record_path(tmp_path, JOB, ev.EXEC)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    os.mkfifo(path)
+
+    verdict = _read_within(5, lambda: _read(tmp_path, ev.EXEC))
+    assert verdict.state == ev.CORRUPT
+    assert "not a regular file" in verdict.detail
+
+    # Confirmations go through the same reader: a FIFO where the writer's
+    # digest belongs cannot be drained either, and makes the record unconfirmed.
+    path.unlink()
+    payload = _envelope(JOB)(ev.EXEC)
+    _put_raw(
+        path, json.dumps(payload, sort_keys=True).encode("utf-8") + b"\n",
+        confirm=False,
+    )
+    os.mkfifo(ev.commit_path(path))
+
+    verdict = _read_within(5, lambda: _read(tmp_path, ev.EXEC))
+    assert verdict.state == ev.UNCONFIRMED
 
 
 def test_reader_rejects_malformed_oversized_and_symlinked_records(
