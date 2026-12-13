@@ -21,8 +21,10 @@ The verdicts:
   because its guardian is gone;
 * ``pending`` - the evidence is *incomplete*, the confirmed launch record agrees
   with the persisted expectation, and the recorded ``(pid, start_token)`` still
-  identifies a live, non-zombie guardian.  Only then can more evidence still be
-  published for this job, so only then is waiting a correct answer;
+  identifies the same, live, non-zombie guardian: the same identity *and* a
+  kernel state the host recognizes as alive.  Only then can more evidence still
+  be published for this job, so only then is waiting a correct answer.  A state
+  letter that is not recognized is not evidence of life, so it never suffices;
 * ``unknown`` - everything else.  Missing launch evidence, a corrupt,
   unconfirmed, mismatched or contradictory record, an ambiguous exec, a dead
   guardian that published no terminal outcome, a reused PID, or liveness that
@@ -62,6 +64,13 @@ DEAD = "dead"
 ZOMBIE = "zombie"
 REUSED = "reused"
 UNVERIFIABLE = "unverifiable"
+
+# Kernel scheduling states that still mean the process exists and can act.  ``T``
+# (stopped) counts: a stopped guardian has not ended and publishes again once it
+# is resumed.  ``X`` is terminated, and a letter outside both sets is simply not
+# something this classifier is willing to read as life.
+LIVE_STATES = frozenset("RSDITWU")
+DEAD_STATES = frozenset("X")
 
 
 @dataclass(frozen=True)
@@ -119,37 +128,28 @@ def _exists(pid: int) -> bool:
 
 
 def _state_letter(pid: int) -> str | None:
-    """The kernel scheduling state letter of ``pid`` (``Z`` is a zombie), or None.
+    """The kernel state letter of ``pid`` as reported by ``ps``, or None.
 
-    Only this one fact is read here; everything that identifies the process comes
-    from :mod:`switchyard.supervisor.identity`, so the classifier and the rest of
-    the supervisor agree on what "the same process" means.
+    This is necessarily a *separate* probe from the start token, which is why
+    Linux does not use it: procfs can report both facts from one read (see
+    :func:`switchyard.supervisor.identity.proc_snapshot`).  Everything that
+    identifies the process still comes from
+    :mod:`switchyard.supervisor.identity`, so the classifier and the rest of the
+    supervisor agree on what "the same process" means.
     """
-    if identity.SYSTEM == "Darwin":
-        try:
-            completed = subprocess.run(
-                ["ps", "-p", str(pid), "-o", "stat="],
-                capture_output=True, text=True, timeout=5, check=False,
-            )
-        except (OSError, subprocess.SubprocessError):
-            return None
-        value = completed.stdout.strip()
-        if completed.returncode != 0 or not value:
-            return None
-        return value[:1].upper()
-    if identity.SYSTEM == "Linux":
-        try:
-            raw = Path(f"/proc/{pid}/stat").read_bytes()
-        except OSError:
-            return None
-        try:
-            fields = raw[raw.rindex(b")") + 2:].split()
-        except ValueError:
-            return None
-        if not fields:
-            return None
-        return fields[0].decode("ascii", "replace").upper()
-    return None
+    if identity.SYSTEM != "Darwin":
+        return None
+    try:
+        completed = subprocess.run(
+            ["ps", "-p", str(pid), "-o", "stat="],
+            capture_output=True, text=True, timeout=5, check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    value = completed.stdout.strip()
+    if completed.returncode != 0 or not value:
+        return None
+    return value[:1].upper()
 
 
 def _recorded_guardian(launch: evidence.Record) -> dict | None:
@@ -166,6 +166,100 @@ def _recorded_guardian(launch: evidence.Record) -> dict | None:
     return {"pid": pid, "start_token": token}
 
 
+def _judge(pid: int, state: str) -> tuple[str, str]:
+    """Read a kernel state letter as liveness, refusing anything unrecognized."""
+    if state == "Z":
+        return ZOMBIE, f"the guardian process {pid} is a zombie"
+    if state in DEAD_STATES:
+        return (
+            DEAD,
+            f"the guardian process {pid} has terminated (state {state!r})",
+        )
+    if state in LIVE_STATES:
+        return LIVE, f"the guardian process {pid} is running (state {state!r})"
+    return (
+        UNVERIFIABLE,
+        f"the guardian process {pid} reported an unrecognized state {state!r}",
+    )
+
+
+def _reuse(pid: int) -> tuple[str, str]:
+    return (
+        REUSED,
+        f"the recorded guardian pid {pid} now belongs to a different process"
+        " (pid reuse)",
+    )
+
+
+def _probe_snapshot(guardian: dict) -> tuple[str, str]:
+    """Probe through one procfs read, so state and identity cannot disagree."""
+    pid = guardian["pid"]
+    try:
+        snapshot = identity.proc_snapshot(pid)
+    except identity.UnsupportedPlatform as exc:  # pragma: no cover - guarded above
+        return UNVERIFIABLE, f"the guardian's process state is unavailable: {exc}"
+    if snapshot is None:
+        if _exists(pid):
+            return (
+                UNVERIFIABLE,
+                f"the guardian process {pid} is running but its kernel state"
+                " cannot be read",
+            )
+        return DEAD, f"the guardian process {pid} is no longer running"
+    state, current = snapshot
+    if current != guardian["start_token"]:
+        return _reuse(pid)
+    return _judge(pid, state)
+
+
+def _probe_separate(guardian: dict) -> tuple[str, str]:
+    """Probe a host without procfs, rechecking the token after reading state.
+
+    The state and the start token come from two ``ps`` calls here, so a pid
+    reused between them would pair one process's state with another's identity.
+    The token is therefore read again afterwards: a changed or unreadable second
+    read fails closed instead of being reported as ``LIVE``.
+    """
+    pid = guardian["pid"]
+    try:
+        current = identity.start_token(pid)
+    except identity.UnsupportedPlatform as exc:  # pragma: no cover - guarded above
+        return UNVERIFIABLE, f"the guardian's start token is unavailable: {exc}"
+    if current is None:
+        if _exists(pid):
+            return (
+                UNVERIFIABLE,
+                f"the guardian process {pid} is running but its kernel start"
+                " token cannot be read",
+            )
+        return DEAD, f"the guardian process {pid} is no longer running"
+    if current != guardian["start_token"]:
+        return _reuse(pid)
+    state = _state_letter(pid)
+    try:
+        rechecked = identity.start_token(pid)
+    except identity.UnsupportedPlatform as exc:  # pragma: no cover - guarded above
+        return UNVERIFIABLE, f"the guardian's start token is unavailable: {exc}"
+    if rechecked is None:
+        return (
+            UNVERIFIABLE,
+            f"the guardian process {pid} passed its state probe but its start"
+            " token became unreadable",
+        )
+    if rechecked != current:
+        return (
+            REUSED,
+            f"the recorded guardian pid {pid} changed hands while it was being"
+            " inspected (pid reuse)",
+        )
+    if state is None:
+        return (
+            UNVERIFIABLE,
+            f"the guardian process {pid} is running but its state cannot be read",
+        )
+    return _judge(pid, state)
+
+
 def _probe(guardian: dict | None) -> tuple[str, str]:
     """Classify the recorded guardian's liveness, and say how it was decided.
 
@@ -177,39 +271,14 @@ def _probe(guardian: dict | None) -> tuple[str, str]:
             UNVERIFIABLE,
             "the launch record does not carry a complete guardian identity",
         )
-    pid = guardian["pid"]
     if not identity.supports_durable_identity():
         return (
             UNVERIFIABLE,
             f"no durable process identity source exists on {identity.SYSTEM!r}",
         )
-    try:
-        current = identity.start_token(pid)
-    except identity.UnsupportedPlatform as exc:  # pragma: no cover - guarded above
-        return UNVERIFIABLE, f"the guardian's start token is unavailable: {exc}"
-    if current is None:
-        if _exists(pid):
-            return (
-                UNVERIFIABLE,
-                f"the guardian process {pid} is running but its kernel start"
-                " token is unreadable",
-            )
-        return DEAD, f"the guardian process {pid} is no longer running"
-    if current != guardian["start_token"]:
-        return (
-            REUSED,
-            f"the recorded guardian pid {pid} now belongs to a different process"
-            " (pid reuse)",
-        )
-    state = _state_letter(pid)
-    if state is None:
-        return (
-            UNVERIFIABLE,
-            f"the guardian process {pid} is running but its state cannot be read",
-        )
-    if state == "Z":
-        return ZOMBIE, f"the guardian process {pid} is a zombie"
-    return LIVE, f"the guardian process {pid} is running"
+    if identity.SYSTEM == "Linux":
+        return _probe_snapshot(guardian)
+    return _probe_separate(guardian)
 
 
 def classify(state_dir: Path, job_id: str) -> Recovery:

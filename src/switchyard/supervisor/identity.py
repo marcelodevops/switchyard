@@ -27,6 +27,35 @@ def _ps(pid: int, *args: str) -> str | None:
     return completed.stdout.strip()
 
 
+def _stat_fields(pid: int) -> list[bytes] | None:
+    """The ``/proc/<pid>/stat`` fields after the command name, from one read."""
+    try:
+        raw = open(f"/proc/{pid}/stat", "rb").read()
+    except OSError:
+        return None
+    try:
+        return raw[raw.rindex(b")") + 2:].split()
+    except ValueError:
+        return None
+
+
+def proc_snapshot(pid: int) -> tuple[str, str] | None:
+    """Return ``(state, start_token)`` from a single ``/proc/<pid>/stat`` read.
+
+    Both facts sit on the same kernel line, so one read is the only way to know
+    they describe the same process: two reads let the pid be reused in between.
+    """
+    if type(pid) is not int or pid <= 0:
+        return None
+    if SYSTEM != "Linux":
+        raise UnsupportedPlatform(f"no procfs snapshot for platform {SYSTEM!r}")
+    fields = _stat_fields(pid)
+    if fields is None or len(fields) < 20:
+        return None
+    state = fields[0].decode("ascii", "replace").upper()
+    return state, fields[19].decode("ascii", "replace")
+
+
 def start_token(pid: int) -> str | None:
     """Return the opaquely comparable kernel start time for ``pid``, or None."""
     if type(pid) is not int or pid <= 0:
@@ -35,17 +64,8 @@ def start_token(pid: int) -> str | None:
         value = _ps(pid, "-o", "lstart=")
         return " ".join(value.split()) if value else None
     if SYSTEM == "Linux":
-        try:
-            raw = open(f"/proc/{pid}/stat", "rb").read()
-        except OSError:
-            return None
-        try:
-            fields = raw[raw.rindex(b")") + 2:].split()
-        except ValueError:
-            return None
-        if len(fields) < 20:
-            return None
-        return fields[19].decode("ascii", "replace")
+        snapshot = proc_snapshot(pid)
+        return None if snapshot is None else snapshot[1]
     raise UnsupportedPlatform(f"no start-time source for platform {SYSTEM!r}")
 
 

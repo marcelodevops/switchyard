@@ -1,10 +1,10 @@
 """Regression tests for P1.6c.4c: read-only guardian recovery classification.
 
 The live-guardian and died-guardian tests spawn real guardians and real workers;
-the liveness-unverifiable cases are made deterministic on purpose, because a
-process whose start token cannot be read cannot be produced reliably from
-outside.  Every test also proves the classifier is read-only, or leaves that to
-the dedicated snapshot test.
+the liveness verdicts a real host will not produce on demand - a terminated
+state, an unrecognized letter, a pid that changes hands between two probes, an
+unreadable start token - are made deterministic instead.  Every test also proves
+the classifier is read-only, or leaves that to the dedicated snapshot test.
 """
 import hashlib
 import json
@@ -277,32 +277,159 @@ def test_pid_reuse_makes_an_incomplete_job_unknown(tmp_path: Path) -> None:
     assert classified.evidence.outcome == ev.INCOMPLETE
 
 
+def _two_probe_host(
+    monkeypatch: pytest.MonkeyPatch, *, tokens: list[str], state: str | None,
+) -> None:
+    """Make the non-procfs probe path deterministic on any host.
+
+    The classifier only takes that path where procfs is absent, so the test
+    selects it explicitly.  ``tokens`` is what the start-token probe returns,
+    one entry per call, so a pid that changes hands between the two probes is
+    reproducible instead of a race.
+    """
+    monkeypatch.setattr(recovery.identity, "SYSTEM", "Darwin")
+    remaining = list(tokens)
+
+    def start_token(pid: int) -> str:
+        return remaining.pop(0) if len(remaining) > 1 else remaining[0]
+
+    monkeypatch.setattr(recovery.identity, "start_token", start_token)
+    monkeypatch.setattr(recovery, "_state_letter", lambda pid: state)
+
+
 def test_unverifiable_liveness_is_unknown_not_pending(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     state_dir = tmp_path / "state"
     argv = _worker("print('never runs')")
+    live_pid = os.getpid()
     _synthetic(
         state_dir, argv,
         guardian_identity={
-            "pid": os.getpid(), "start_token": identity.start_token(os.getpid()),
+            "pid": live_pid, "start_token": identity.start_token(live_pid),
         },
     )
 
-    monkeypatch.setattr(recovery.identity, "start_token", lambda pid: None)
+    # Whatever the host, the kernel facts about the guardian become unreadable.
+    if identity.SYSTEM == "Linux":
+        monkeypatch.setattr(recovery.identity, "proc_snapshot", lambda pid: None)
+    else:
+        monkeypatch.setattr(recovery.identity, "start_token", lambda pid: None)
     unreadable = recovery.classify(state_dir, JOB)
     assert unreadable.verdict == ev.UNKNOWN
     assert unreadable.pending is False
     assert unreadable.guardian_liveness == recovery.UNVERIFIABLE
-    assert "start" in unreadable.guardian_detail
+    assert "cannot be read" in unreadable.guardian_detail
 
     monkeypatch.undo()
-    monkeypatch.setattr(recovery, "_state_letter", lambda pid: None)
+    _two_probe_host(
+        monkeypatch, tokens=[identity.start_token(live_pid)], state=None,
+    )
     undecidable = recovery.classify(state_dir, JOB)
     assert undecidable.verdict == ev.UNKNOWN
     assert undecidable.pending is False
     assert undecidable.guardian_liveness == recovery.UNVERIFIABLE
     assert "state cannot be read" in undecidable.guardian_detail
+
+
+def test_a_dead_state_letter_is_unknown_not_pending(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``X`` is terminated, not alive: a dead guardian cannot make a job pending."""
+    state_dir = tmp_path / "state"
+    argv = _worker("print('never runs')")
+    recorded = "recorded-start-token"
+    _synthetic(
+        state_dir, argv,
+        guardian_identity={"pid": os.getpid(), "start_token": recorded},
+    )
+    _two_probe_host(monkeypatch, tokens=[recorded], state="X")
+
+    classified = recovery.classify(state_dir, JOB)
+
+    assert classified.verdict == ev.UNKNOWN
+    assert classified.pending is False
+    assert classified.resolved is False
+    assert classified.guardian_liveness == recovery.DEAD
+    assert "state 'X'" in classified.guardian_detail
+    # The launch is confirmed and matched; only liveness forbids waiting.
+    assert classified.evidence.record(ev.LAUNCH).ok
+    assert classified.evidence.outcome == ev.INCOMPLETE
+
+
+def test_an_unrecognized_state_letter_is_unknown_not_pending(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An unreadable letter is not evidence of life, however alive the pid looks."""
+    state_dir = tmp_path / "state"
+    argv = _worker("print('never runs')")
+    recorded = "recorded-start-token"
+    _synthetic(
+        state_dir, argv,
+        guardian_identity={"pid": os.getpid(), "start_token": recorded},
+    )
+    _two_probe_host(monkeypatch, tokens=[recorded], state="?")
+
+    classified = recovery.classify(state_dir, JOB)
+
+    assert classified.verdict == ev.UNKNOWN
+    assert classified.pending is False
+    assert classified.guardian_liveness == recovery.UNVERIFIABLE
+    assert "unrecognized state '?'" in classified.guardian_detail
+
+
+def test_pid_reuse_between_the_probes_is_unknown_not_pending(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The state probe and the token probe must describe the same process."""
+    state_dir = tmp_path / "state"
+    argv = _worker("print('never runs')")
+    recorded = "recorded-start-token"
+    _synthetic(
+        state_dir, argv,
+        guardian_identity={"pid": os.getpid(), "start_token": recorded},
+    )
+    # The pid matched before the state was read and belongs to someone else after.
+    _two_probe_host(
+        monkeypatch, tokens=[recorded, "someone-elses-token"], state="S",
+    )
+
+    classified = recovery.classify(state_dir, JOB)
+
+    assert classified.verdict == ev.UNKNOWN
+    assert classified.pending is False
+    assert classified.guardian_liveness == recovery.REUSED
+    assert "pid reuse" in classified.guardian_detail
+    assert "changed hands" in classified.guardian_detail
+
+
+@pytest.mark.skipif(identity.SYSTEM != "Linux", reason="procfs snapshot only")
+def test_linux_reads_state_and_identity_from_one_snapshot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """On procfs, state and start token come from the same kernel line."""
+    live_pid = os.getpid()
+    recorded = identity.start_token(live_pid)
+    state_dir = tmp_path / "state"
+    argv = _worker("print('never runs')")
+    _synthetic(
+        state_dir, argv,
+        guardian_identity={"pid": live_pid, "start_token": recorded},
+    )
+
+    def separate_probe(pid: int) -> str:
+        raise AssertionError("Linux must not probe state and identity separately")
+
+    monkeypatch.setattr(recovery, "_state_letter", separate_probe)
+
+    classified = recovery.classify(state_dir, JOB)
+
+    assert classified.pending is True
+    assert classified.guardian_liveness == recovery.LIVE
+    snapshot = identity.proc_snapshot(live_pid)
+    assert snapshot is not None
+    assert snapshot[1] == recorded
+    assert snapshot[0] in recovery.LIVE_STATES
 
 
 def test_an_ambiguous_exec_stays_unknown_and_keeps_the_termination(
