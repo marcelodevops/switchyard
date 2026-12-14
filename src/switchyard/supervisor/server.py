@@ -44,7 +44,7 @@ from ..workspace_lock import (
     WorkspaceLockStore,
     canonical_workspace_root,
 )
-from . import collector, execution_evidence, guardian, identity, receipt
+from . import collector, execution_evidence, guardian, identity, receipt, recovery
 from .output_store import (
     DEFAULT_MAX_JOB_BYTES, DEFAULT_MAX_READ_BYTES, DEFAULT_READ_BYTES,
     OutputStorageError, OutputStore, OutputValidationError, validate_job_id,
@@ -498,6 +498,158 @@ class Supervisor:
             )
         return verdict, ident
 
+    def _recover_guardian_job(self, row, root: Path) -> bool:
+        """Recover a guardian-backed job from persisted execution evidence.
+
+        Returns True if the job is guardian-backed (handled here), False if it
+        has no guardian expectation and should use legacy receipt recovery.
+        """
+        job_id = row["job_id"]
+        exp_path = execution_evidence.expectation_path(self.config.state_dir, job_id)
+        if not os.path.lexists(exp_path):
+            return False
+
+        state = row["state"]
+
+        def _ensure_unknown(reason: str) -> None:
+            if state != "unknown":
+                self._persist_transition(
+                    job_id,
+                    "unknown",
+                    row["output"],
+                    bool(row["truncated"]),
+                    reason,
+                )
+
+        rec = recovery.classify(self.config.state_dir, job_id)
+        binding = rec.evidence.binding
+        journal_tag = row["launch_tag"] if "launch_tag" in row.keys() else None
+        journal_gen = row["launch_generation"] if "launch_generation" in row.keys() else None
+        if (
+            not isinstance(journal_tag, str)
+            or not journal_tag
+            or not isinstance(journal_gen, str)
+            or not journal_gen
+            or binding.get("job_id") != job_id
+            or binding.get("launch_tag") != journal_tag
+            or binding.get("launch_generation") != journal_gen
+        ):
+            _ensure_unknown(
+                "guardian execution evidence launch identity does not match journal;"
+                " outcome unknown, not replayed, workspace quarantined"
+            )
+            return True
+
+        if rec.pending:
+            _ensure_unknown(
+                f"guardian still active ({rec.guardian_liveness}); outcome unknown,"
+                " not replayed, workspace reserved"
+            )
+            return True
+
+        if not rec.resolved or (
+            rec.outcome == execution_evidence.SUCCEEDED and not rec.evidence.execution_confirmed
+        ):
+            _ensure_unknown(
+                f"guardian recovery inconclusive ({rec.verdict}): {rec.detail};"
+                " outcome unknown, not replayed, workspace quarantined"
+            )
+            return True
+
+        if rec.outcome in (
+            execution_evidence.SUCCEEDED,
+            execution_evidence.FAILED,
+            execution_evidence.SIGNALLED,
+        ):
+            exit_rec = rec.evidence.record(execution_evidence.EXIT)
+            worker_ident = (exit_rec.payload or {}).get("worker") if exit_rec.ok else None
+            worker_pid = worker_ident.get("pid") if isinstance(worker_ident, dict) else None
+            if not isinstance(worker_pid, int) or isinstance(worker_pid, bool) or worker_pid <= 0:
+                _ensure_unknown(
+                    "worker process group could not be identified from recovered execution"
+                    " evidence; outcome unknown, not replayed, workspace quarantined"
+                )
+                return True
+            if _group_exists(worker_pid):
+                exit_code = (
+                    rec.evidence.termination.get("exit_code")
+                    if isinstance(rec.evidence.termination, dict)
+                    else None
+                )
+                self._persist_transition(
+                    job_id,
+                    "orphaned",
+                    row["output"],
+                    bool(row["truncated"]),
+                    f"worker exited ({rec.outcome}) while descendants remain active in its"
+                    f" process group {worker_pid}; workspace quarantined, not replayed",
+                    exit_code=exit_code,
+                )
+                return True
+
+        g_pid = rec.guardian.get("pid") if isinstance(rec.guardian, dict) else None
+        if isinstance(g_pid, int) and not isinstance(g_pid, bool) and g_pid > 0 and _group_exists(g_pid):
+            _ensure_unknown(
+                f"guardian process group {g_pid} still exists; outcome unknown,"
+                " not replayed, workspace quarantined"
+            )
+            return True
+
+        c_rec = collector.read_collector_record(
+            self.output_store.output_dir, job_id, require_confirmed=True
+        )
+        c_status = (c_rec or {}).get("status")
+        try:
+            meta = self.output_store.metadata(job_id)
+        except OutputStorageError:
+            meta = None
+
+        if (
+            c_status != "exited_ok"
+            or meta is None
+            or not meta["finalized"]
+        ):
+            _ensure_unknown(
+                f"output collector incomplete ({c_status or 'missing'});"
+                " outcome unknown, not replayed, workspace quarantined"
+            )
+            return True
+
+        if rec.outcome == execution_evidence.SUCCEEDED:
+            target_state = "succeeded"
+            exit_code = (
+                rec.evidence.termination.get("exit_code")
+                if isinstance(rec.evidence.termination, dict)
+                else 0
+            )
+            reason = (
+                f"recovered confirmed guardian success ({rec.detail});"
+                " output is an unverified worker report"
+            )
+        else:
+            target_state = "failed"
+            exit_code = (
+                rec.evidence.termination.get("exit_code")
+                if isinstance(rec.evidence.termination, dict)
+                else None
+            )
+            reason = (
+                f"recovered confirmed guardian {rec.outcome} ({rec.detail});"
+                " output is an unverified worker report"
+            )
+
+        if self._persist_transition(
+            job_id,
+            target_state,
+            row["output"],
+            bool(meta["truncated"]),
+            reason,
+            exit_code=exit_code,
+            collector_state="exited_ok",
+        ):
+            self._release(root, job_id)
+        return True
+
     def _recover_on_startup(self) -> None:
         """Fail-closed startup recovery using persisted launch expectations and receipts."""
         for row in self.store.visible():
@@ -516,6 +668,8 @@ class Supervisor:
                     )
                 except WorkspaceLockError:
                     pass
+            if state in ("queued", "running", "unknown") and self._recover_guardian_job(row, root):
+                continue
             if state not in ("queued", "running"):
                 continue
             verdict, ident = self._launch_evidence(row, live=True)
