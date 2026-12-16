@@ -1,6 +1,8 @@
 """Regression tests for online guardian recovery after supervisor restart."""
 from __future__ import annotations
 
+import hashlib
+import json
 import os
 from pathlib import Path
 import shutil
@@ -14,7 +16,7 @@ import pytest
 
 from switchyard.reconcile_cli import main as reconcile_cli_main
 from switchyard.supervisor import ProtocolError, Supervisor, SupervisorClient, load_config
-from switchyard.supervisor import execution_evidence, identity
+from switchyard.supervisor import collector, execution_evidence, identity, recovery
 from switchyard.workspace_lock import WorkspaceLockStore
 
 
@@ -406,4 +408,129 @@ def test_online_recheck_bounded_timeout_and_preserves_operator_reconciliation(
         if sleeper.poll() is None:
             sleeper.kill()
             sleeper.wait(timeout=5)
+        shutil.rmtree(state_dir, ignore_errors=True)
+
+
+def test_online_recheck_survives_unconfirmed_exit_publication_window(tmp_path: Path) -> None:
+    """Pause exit publication across one poll (unconfirmed -> unknown), then complete it."""
+    state_dir = _make_state_dir()
+    workspace = (tmp_path / "ws").resolve()
+    workspace.mkdir()
+    (workspace / ".git").mkdir()
+
+    worker_bin = _make_worker_script(tmp_path / "ok.py", "print('ok')")
+    workers_cfg = _write_workers_toml(tmp_path / "workers.toml", worker_bin, kind="agy")
+    cfg_path = _write_supervisor_toml(
+        state_dir,
+        workspace,
+        workers_cfg,
+        guardian_enabled=True,
+        guardian_recovery_timeout=60.0,
+    )
+
+    # Use a short-lived exited process so recovery.classify sees guardian_liveness != LIVE
+    # and therefore returns verdict='unknown' (pending=False) when exit is unconfirmed.
+    exited_guardian = subprocess.Popen([sys.executable, "-c", "pass"])
+    exited_guardian.wait(timeout=5)
+    exited_worker = subprocess.Popen([sys.executable, "-c", "pass"])
+    exited_worker.wait(timeout=5)
+    g_ident = {"pid": exited_guardian.pid, "start_token": "dead-guardian-token"}
+    w_ident = {"pid": exited_worker.pid, "start_token": "dead-worker-token"}
+
+    try:
+        sup1 = Supervisor(load_config(cfg_path))
+        job_id = "job-unconfirmed-exit"
+        prep = sup1.prepare_launch(job_id, "fake-worker", "w1", workspace, "p", exclusive=True)
+        argv = ["echo", "p"]
+        execution_evidence.write_expectation(
+            state_dir,
+            job_id=job_id,
+            launch_tag=prep["launch_tag"],
+            launch_generation=prep["launch_generation"],
+            worker_argv=argv,
+        )
+        launch_payload = execution_evidence.envelope(
+            job_id=job_id,
+            launch_tag=prep["launch_tag"],
+            launch_generation=prep["launch_generation"],
+            kind=execution_evidence.LAUNCH,
+        )
+        launch_payload["worker_argv_sha256"] = execution_evidence.argv_digest(argv)
+        launch_payload["guardian"] = g_ident
+        launch_payload["worker_log"] = None
+        execution_evidence.write_record(
+            execution_evidence.record_path(state_dir, job_id, execution_evidence.LAUNCH),
+            launch_payload,
+        )
+        exec_payload = execution_evidence.envelope(
+            job_id=job_id,
+            launch_tag=prep["launch_tag"],
+            launch_generation=prep["launch_generation"],
+            kind=execution_evidence.EXEC,
+        )
+        exec_payload["guardian"] = g_ident
+        exec_payload["worker"] = w_ident
+        exec_payload["execve"] = execution_evidence.EXECVE_CONFIRMED
+        exec_payload["basis"] = "child_normal_exit"
+        execution_evidence.write_record(
+            execution_evidence.record_path(state_dir, job_id, execution_evidence.EXEC),
+            exec_payload,
+        )
+
+        # Write exit payload WITHOUT its .commit file to pause publication in UNCONFIRMED state.
+        exit_payload = execution_evidence.envelope(
+            job_id=job_id,
+            launch_tag=prep["launch_tag"],
+            launch_generation=prep["launch_generation"],
+            kind=execution_evidence.EXIT,
+        )
+        exit_payload["guardian"] = g_ident
+        exit_payload["worker"] = w_ident
+        exit_payload["termination"] = {"outcome": "exited", "exit_code": 0}
+        exit_path = execution_evidence.record_path(state_dir, job_id, execution_evidence.EXIT)
+        exit_bytes = json.dumps(exit_payload, sort_keys=True).encode("utf-8")
+        exit_path.write_bytes(exit_bytes)
+
+        sup1.output_store.append(job_id, b"published-after-pause\n")
+        sup1.output_store.finalize(job_id)
+        collector._write_collector_record(
+            sup1.output_store.output_dir,
+            job_id,
+            {"job_id": job_id, "status": "exited_ok"},
+        )
+        sup1.close()
+
+        # Verify classifier returns verdict='unknown' (not 'pending') during paused publication.
+        rec_mid = recovery.classify(state_dir, job_id)
+        assert rec_mid.verdict == execution_evidence.UNKNOWN
+        assert rec_mid.pending is False
+        assert rec_mid.evidence.record(execution_evidence.EXIT).state == execution_evidence.UNCONFIRMED
+
+        sup2 = Supervisor(load_config(cfg_path))
+        try:
+            # First poll sees unconfirmed exit: must stay unknown, quarantined, and still tracked.
+            assert job_id in sup2._pending_guardian_jobs
+            assert sup2._recheck_guardian_jobs_once() == 1
+            assert job_id in sup2._pending_guardian_jobs
+            res_mid = sup2._result({"job_id": job_id})
+            assert res_mid["state"] == "unknown"
+            assert res_mid["quarantined"] is True
+            assert job_id in sup2._holders(workspace)
+
+            # Complete exit publication (write .commit digest) and run a later poll.
+            commit_path = execution_evidence.commit_path(exit_path)
+            commit_path.write_text(hashlib.sha256(exit_bytes).hexdigest() + "\n", encoding="utf-8")
+
+            assert sup2._recheck_guardian_jobs_once() == 0
+            assert job_id not in sup2._pending_guardian_jobs
+            res_done = sup2._result({"job_id": job_id})
+            assert res_done["state"] == "succeeded"
+            assert res_done["execution_evidence"]["exit_code"] == 0
+            assert res_done["verified"] is False
+            assert res_done["quarantined"] is False
+            assert "published-after-pause" in res_done["output"]
+            assert WorkspaceLockStore().owner(workspace) is None
+        finally:
+            sup2.close()
+    finally:
         shutil.rmtree(state_dir, ignore_errors=True)
