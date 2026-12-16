@@ -576,6 +576,16 @@ class Supervisor:
                 f"guardian recovery inconclusive ({rec.verdict}): {rec.detail};"
                 " outcome unknown, not replayed, workspace quarantined"
             )
+            records = rec.evidence.records.values()
+            if (
+                not rec.resolved
+                and any(r.state == execution_evidence.UNCONFIRMED for r in records)
+                and not any(
+                    r.state in (execution_evidence.CORRUPT, execution_evidence.MISMATCHED)
+                    for r in records
+                )
+            ):
+                return "retry"
             return "quarantined"
 
         if rec.outcome in (
