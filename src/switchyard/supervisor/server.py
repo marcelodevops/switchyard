@@ -297,6 +297,7 @@ class SupervisorConfig:
     default_read_bytes: int = DEFAULT_READ_BYTES
     max_read_bytes: int = DEFAULT_MAX_READ_BYTES
     guardian_enabled: bool = False
+    guardian_recovery_timeout: float = 3600.0
 
 
 def load_config(path: Path) -> SupervisorConfig:
@@ -344,6 +345,12 @@ def load_config(path: Path) -> SupervisorConfig:
     guardian_enabled = sup.get("guardian_enabled", False)
     if type(guardian_enabled) is not bool:
         raise ValueError("guardian_enabled must be a boolean")
+    guardian_recovery_timeout = sup.get("guardian_recovery_timeout", 3600.0)
+    if (
+        type(guardian_recovery_timeout) not in (int, float)
+        or guardian_recovery_timeout <= 0
+    ):
+        raise ValueError("guardian_recovery_timeout must be a positive number")
     raw_workspaces = data.get("workspaces", {})
     if not isinstance(raw_workspaces, dict) or not raw_workspaces:
         raise ValueError("at least one workspace must be configured")
@@ -370,6 +377,7 @@ def load_config(path: Path) -> SupervisorConfig:
         default_read_bytes=default_read_bytes,
         max_read_bytes=max_read_bytes,
         guardian_enabled=guardian_enabled,
+        guardian_recovery_timeout=float(guardian_recovery_timeout),
     )
 
 
@@ -430,6 +438,9 @@ class Supervisor:
             self.started_monotonic = time.monotonic()
             self.stop_event = asyncio.Event()
             self._heartbeat_task: asyncio.Task | None = None
+            self._guardian_recovery_task: asyncio.Task | None = None
+            self._pending_guardian_jobs: dict[str, Path] = {}
+            self._pending_guardian_deadlines: dict[str, float] = {}
             self._server: asyncio.AbstractServer | None = None
             self._recover_on_startup()
         except BaseException:
@@ -504,10 +515,21 @@ class Supervisor:
         Returns True if the job is guardian-backed (handled here), False if it
         has no guardian expectation and should use legacy receipt recovery.
         """
+        return self._recover_guardian_job_status(row, root) != "not_guardian"
+
+    def _recover_guardian_job_status(self, row, root: Path) -> str:
+        """Recover a guardian-backed job and classify whether rechecking may continue.
+
+        Returns one of:
+        - ``"not_guardian"``: no guardian expectation exists.
+        - ``"done"``: transitioned to a terminal/orphaned state (or journal failed).
+        - ``"retry"``: pending guardian or active collector finalization; safe to recheck.
+        - ``"quarantined"``: permanently inconclusive/mismatched; keep quarantined without polling.
+        """
         job_id = row["job_id"]
         exp_path = execution_evidence.expectation_path(self.config.state_dir, job_id)
         if not os.path.lexists(exp_path):
-            return False
+            return "not_guardian"
 
         state = row["state"]
 
@@ -538,14 +560,14 @@ class Supervisor:
                 "guardian execution evidence launch identity does not match journal;"
                 " outcome unknown, not replayed, workspace quarantined"
             )
-            return True
+            return "quarantined"
 
         if rec.pending:
             _ensure_unknown(
                 f"guardian still active ({rec.guardian_liveness}); outcome unknown,"
                 " not replayed, workspace reserved"
             )
-            return True
+            return "retry"
 
         if not rec.resolved or (
             rec.outcome == execution_evidence.SUCCEEDED and not rec.evidence.execution_confirmed
@@ -554,7 +576,7 @@ class Supervisor:
                 f"guardian recovery inconclusive ({rec.verdict}): {rec.detail};"
                 " outcome unknown, not replayed, workspace quarantined"
             )
-            return True
+            return "quarantined"
 
         if rec.outcome in (
             execution_evidence.SUCCEEDED,
@@ -569,7 +591,7 @@ class Supervisor:
                     "worker process group could not be identified from recovered execution"
                     " evidence; outcome unknown, not replayed, workspace quarantined"
                 )
-                return True
+                return "quarantined"
             if _group_exists(worker_pid):
                 exit_code = (
                     rec.evidence.termination.get("exit_code")
@@ -585,7 +607,7 @@ class Supervisor:
                     f" process group {worker_pid}; workspace quarantined, not replayed",
                     exit_code=exit_code,
                 )
-                return True
+                return "done"
 
         g_pid = rec.guardian.get("pid") if isinstance(rec.guardian, dict) else None
         if isinstance(g_pid, int) and not isinstance(g_pid, bool) and g_pid > 0 and _group_exists(g_pid):
@@ -593,7 +615,7 @@ class Supervisor:
                 f"guardian process group {g_pid} still exists; outcome unknown,"
                 " not replayed, workspace quarantined"
             )
-            return True
+            return "retry"
 
         c_rec = collector.read_collector_record(
             self.output_store.output_dir, job_id, require_confirmed=True
@@ -613,7 +635,9 @@ class Supervisor:
                 f"output collector incomplete ({c_status or 'missing'});"
                 " outcome unknown, not replayed, workspace quarantined"
             )
-            return True
+            if c_status in (None, "running"):
+                return "retry"
+            return "quarantined"
 
         if rec.outcome == execution_evidence.SUCCEEDED:
             target_state = "succeeded"
@@ -648,7 +672,7 @@ class Supervisor:
             collector_state="exited_ok",
         ):
             self._release(root, job_id)
-        return True
+        return "done"
 
     def _recover_on_startup(self) -> None:
         """Fail-closed startup recovery using persisted launch expectations and receipts."""
@@ -668,8 +692,15 @@ class Supervisor:
                     )
                 except WorkspaceLockError:
                     pass
-            if state in ("queued", "running", "unknown") and self._recover_guardian_job(row, root):
-                continue
+            if state in ("queued", "running", "unknown"):
+                status = self._recover_guardian_job_status(row, root)
+                if status != "not_guardian":
+                    if status == "retry" and self.journal_healthy and job_id not in self.unpersisted_jobs:
+                        self._pending_guardian_jobs[job_id] = root
+                        self._pending_guardian_deadlines[job_id] = (
+                            time.monotonic() + self.config.guardian_recovery_timeout
+                        )
+                    continue
             if state not in ("queued", "running"):
                 continue
             verdict, ident = self._launch_evidence(row, live=True)
@@ -936,6 +967,44 @@ class Supervisor:
             self._write_heartbeat("running")
             await asyncio.sleep(self.config.heartbeat_interval)
 
+    def _recheck_guardian_jobs_once(self) -> int:
+        if not self.journal_healthy or not self._pending_guardian_jobs:
+            return 0
+        now = time.monotonic()
+        for job_id, root in list(self._pending_guardian_jobs.items()):
+            if not self.journal_healthy or job_id in self.unpersisted_jobs:
+                self._pending_guardian_jobs.pop(job_id, None)
+                self._pending_guardian_deadlines.pop(job_id, None)
+                continue
+            deadline = self._pending_guardian_deadlines.get(job_id)
+            if deadline is not None and now >= deadline:
+                self._pending_guardian_jobs.pop(job_id, None)
+                self._pending_guardian_deadlines.pop(job_id, None)
+                continue
+            row = self.store.get(job_id)
+            if (
+                row is None
+                or row["forgotten"]
+                or row["state"] not in ("queued", "running", "unknown")
+            ):
+                self._pending_guardian_jobs.pop(job_id, None)
+                self._pending_guardian_deadlines.pop(job_id, None)
+                continue
+            status = self._recover_guardian_job_status(row, root)
+            if status != "retry":
+                self._pending_guardian_jobs.pop(job_id, None)
+                self._pending_guardian_deadlines.pop(job_id, None)
+        return len(self._pending_guardian_jobs)
+
+    async def _guardian_recovery_loop(self) -> None:
+        while self._pending_guardian_jobs and self.journal_healthy and not self.stop_event.is_set():
+            await asyncio.sleep(self.config.heartbeat_interval)
+            if self.stop_event.is_set():
+                break
+            remaining = self._recheck_guardian_jobs_once()
+            if remaining == 0:
+                break
+
     async def serve(self) -> None:
         socket_path = self.config.socket_path
         try:
@@ -953,6 +1022,8 @@ class Supervisor:
                 except NotImplementedError:  # pragma: no cover
                     pass
             self._heartbeat_task = asyncio.create_task(self._beat())
+            if self._pending_guardian_jobs:
+                self._guardian_recovery_task = asyncio.create_task(self._guardian_recovery_loop())
             print(f"supervisor {self.generation} listening on {socket_path}", flush=True)
             await self.stop_event.wait()
         finally:
@@ -967,6 +1038,12 @@ class Supervisor:
             self._heartbeat_task.cancel()
             try:
                 await self._heartbeat_task
+            except (asyncio.CancelledError, Exception):
+                pass
+        if self._guardian_recovery_task is not None:
+            self._guardian_recovery_task.cancel()
+            try:
+                await self._guardian_recovery_task
             except (asyncio.CancelledError, Exception):
                 pass
         for task in (
