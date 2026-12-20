@@ -68,7 +68,7 @@ TERMINATION_WAIT = 2.0
 def _worker_command(worker, root: Path, prompt: str) -> tuple[list[str], bytes | None]:
     resolved_bin = shutil.which(worker.bin_path) or worker.bin_path
     if isinstance(worker, AgyWorker):
-        cmd = [resolved_bin, "-p", prompt, "--output-format", "json"]
+        cmd = [resolved_bin, "--no-server", "-p", prompt, "--output-format", "json"]
         if worker.effort:
             cmd.extend(["--effort", worker.effort])
         if worker.model:

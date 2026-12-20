@@ -33,7 +33,7 @@ class AgyWorker(Worker):
 
     async def execute(self, task: Task) -> Result:
         resolved_bin = shutil.which(self.bin_path) or self.bin_path
-        cmd = [resolved_bin, "-p", task.prompt, "--output-format", "json"]
+        cmd = [resolved_bin, "--no-server", "-p", task.prompt, "--output-format", "json"]
         if self.effort:
             cmd.extend(["--effort", self.effort])
         if self.model:

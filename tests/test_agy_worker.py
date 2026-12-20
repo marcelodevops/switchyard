@@ -44,6 +44,7 @@ async def test_agy_worker_executes_prompt(monkeypatch):
     assert result.output == "def add(a, b): return a + b"
     assert result.worker_name == "agy"
     assert result.metadata.get("duration_seconds") == 1.2
+    assert "--no-server" in recorded_cmd
     assert "-p" in recorded_cmd
     assert "Write an add function in Python" in recorded_cmd
     assert "--output-format" in recorded_cmd
@@ -126,3 +127,26 @@ async def test_agy_worker_handles_plain_text_fallback(monkeypatch):
 
     assert result.success is True
     assert result.output == "Plain text model answer"
+
+
+def test_supervisor_worker_command_isolates_agy_with_no_server(tmp_path):
+    from switchyard.supervisor.server import _worker_command
+
+    worker = AgyWorker(
+        name="agy",
+        capabilities={"coding"},
+        bin_path="agy",
+        effort="low",
+        model="gemini-3-flash",
+    )
+    cmd, stdin_bytes = _worker_command(worker, tmp_path, "Check workspace")
+    assert stdin_bytes is None
+    assert "--no-server" in cmd
+    assert "-p" in cmd
+    assert "Check workspace" in cmd
+    assert "--output-format" in cmd
+    assert "json" in cmd
+    assert "--effort" in cmd
+    assert "low" in cmd
+    assert "--model" in cmd
+    assert "gemini-3-flash" in cmd
