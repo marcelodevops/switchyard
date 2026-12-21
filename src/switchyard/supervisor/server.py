@@ -421,11 +421,10 @@ class Supervisor:
         try:
             if os.fstat(self._state_lock.fileno()).st_mode & 0o077:
                 raise ValueError("supervisor state lock must be private (chmod 600)")
-            if inherited_raw is None:
-                try:
-                    fcntl.flock(self._state_lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-                except BlockingIOError as exc:
-                    raise ValueError("another supervisor owns this state directory") from exc
+            try:
+                fcntl.flock(self._state_lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as exc:
+                raise ValueError("another supervisor owns this state directory") from exc
             _prepare_socket(self.config.socket_path, unlink_stale=False)
             self.registry = (
                 build_registry_from_config(config.workers_config)
