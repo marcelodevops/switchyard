@@ -10,6 +10,28 @@ This guide covers the verified **local Agy dispatch** setup using Switchyard's p
 - The `agy` CLI installed and available on `PATH` (or configured via `bin_path`).
 - A private state directory (mode `0700`, e.g. `/tmp/switchyard-state` or `~/.local/state/switchyard`) and one or more existing Git checkouts/worktrees containing `.git`.
 
+## Quickstart (Reusable Supervisor Lifecycle)
+
+Instead of generating `workers.toml`, `supervisor.toml`, and readiness polling loops for each task, use `switchyard.supervisor.local` (defaults to `guardian_enabled = true` and a local `agy` worker):
+
+```bash
+# Start in the background, generate configs, wait for ping() readiness, and print MCP details:
+python -m switchyard.supervisor.local up \
+  --workspace my-repo=/abs/path/to/git/worktree
+
+# Check status or stop cleanly by state_dir:
+python -m switchyard.supervisor.local status --state-dir /tmp/sy-sup-xxxxxx
+python -m switchyard.supervisor.local stop --state-dir /tmp/sy-sup-xxxxxx
+
+# Or run a one-shot client/driver with SWITCHYARD_SUPERVISOR_SOCKET and
+# SWITCHYARD_SUPERVISOR_STATE_DIR exported automatically, then stop on exit:
+python -m switchyard.supervisor.local run \
+  --workspace my-repo=/abs/path/to/git/worktree -- \
+  python your_mcp_driver.py
+```
+
+In Python, `switchyard.supervisor.LocalSupervisorSession` provides the same config generation, readiness wait, `.client`, `.mcp_command()`, and clean teardown as a context manager. Keep target repository test environments (for example, a separate `.venv`) isolated to their own repositories.
+
 ## 1. Worker Configuration (`workers.toml`)
 
 Define the local `agy` worker:
