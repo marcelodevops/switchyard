@@ -383,6 +383,11 @@ token **and** environment — so "alive" does not mean "still the worker we expe
   grandchild dies with it, verified by `test_deadline_terminates_the_whole_worker_group`.
 - Before `killpg`, the recorded identity must still verify — a reused `pgid` must
   never be signalled.
+- **Bounded drain grace:** after a worker exits, a short-lived helper child may
+  still be terminating in the group. The online drain check is nonblocking: it
+  records a 2 s deadline and the periodic recovery loop rechecks each group until
+  it drains. Descendants still present after that deadline keep the job
+  `orphaned` and the workspace quarantined.
 - **Not tracked:** a descendant that calls `setsid` (or is reparented and changes
   its group) escapes the group. Full descendant tracking would need a macOS-only
   process-tree walk or a Linux cgroup; neither is in this prototype, and no

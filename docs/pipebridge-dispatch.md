@@ -165,8 +165,11 @@ Codex uses `exec --json --ephemeral --sandbox workspace-write`, reads the prompt
 from stdin, and disables the documented `switchyard-dispatch` MCP entry in its
 child config to avoid immediate self-dispatch recursion. Other custom bridge
 names must also be disabled in the worker's configuration. OpenCode uses
-`run --format json -- <prompt>` with the process cwd. It does not add `--auto`
-or permission bypass flags. Both require a completed text event, reject
+`run --standalone --format json -- <prompt>` with the process cwd and `PWD` set
+to the assigned worktree so each job runs with a private server instead of a
+shared background service whose project directory can differ from the assigned
+worktree. It does not add `--auto` or
+permission bypass flags. Both require a completed text event, reject
 malformed/error JSONL, cap each stdout/stderr stream at 2 MiB, and terminate
 their POSIX process group on timeout/cancellation. Existing CLI defaults and
 credentials apply; terminal permissions may cause a headless task to fail or

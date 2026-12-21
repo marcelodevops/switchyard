@@ -39,8 +39,10 @@ async def _stop(process):
 
 async def _run(cmd, cwd, timeout, stdin=None):
     session_isolated = os.name == "posix"
+    env = {**os.environ, "PWD": cwd} if cwd is not None else None
     process = await asyncio.create_subprocess_exec(
-        *cmd, cwd=cwd, stdin=asyncio.subprocess.PIPE if stdin is not None else asyncio.subprocess.DEVNULL,
+        *cmd, cwd=cwd, env=env,
+        stdin=asyncio.subprocess.PIPE if stdin is not None else asyncio.subprocess.DEVNULL,
         stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
         **({"start_new_session": True} if session_isolated else {}),
     )
@@ -141,7 +143,7 @@ class JsonCliWorker(Worker):
             cmd += ["-"]
             stdin = task.prompt.encode("utf-8")
         else:
-            cmd = [binary, "run", "--format", "json"]
+            cmd = [binary, "run", "--standalone", "--format", "json"]
             if self.model:
                 cmd += ["--model", self.model]
             cmd += ["--", task.prompt]
