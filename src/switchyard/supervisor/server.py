@@ -400,9 +400,24 @@ class Supervisor:
         lock_path = self.config.state_dir / "supervisor.lock"
         if os.path.islink(lock_path):
             raise ValueError("supervisor state lock must not be a symlink")
-        self._state_lock = os.fdopen(
-            os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600), "r+b"
-        )
+        inherited_raw = os.environ.pop("SWITCHYARD_SUPERVISOR_LOCK_FD", None)
+        if inherited_raw is not None:
+            try:
+                inherited_fd = int(inherited_raw)
+            except ValueError as exc:
+                raise ValueError("invalid inherited supervisor lock fd") from exc
+            if inherited_fd < 3 or not lock_path.exists():
+                raise ValueError("invalid inherited supervisor lock fd")
+            fd_stat = os.fstat(inherited_fd)
+            path_stat = os.lstat(lock_path)
+            if (fd_stat.st_dev, fd_stat.st_ino) != (path_stat.st_dev, path_stat.st_ino):
+                raise ValueError("inherited supervisor lock fd does not match supervisor.lock")
+            os.set_inheritable(inherited_fd, False)
+            self._state_lock = os.fdopen(inherited_fd, "r+b")
+        else:
+            self._state_lock = os.fdopen(
+                os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600), "r+b"
+            )
         try:
             if os.fstat(self._state_lock.fileno()).st_mode & 0o077:
                 raise ValueError("supervisor state lock must be private (chmod 600)")

@@ -1,0 +1,376 @@
+"""Tests for reusable local supervisor setup, readiness, and CLI lifecycle."""
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+
+import pytest
+
+from switchyard.supervisor import (
+    LocalSupervisorSession,
+    SupervisorUnavailable,
+    load_config,
+    write_local_configs,
+)
+from switchyard.supervisor.local import main as local_main, parse_workspace_arg
+
+
+def _make_state_dir() -> Path:
+    path = Path(tempfile.mkdtemp(prefix="sy-loc-", dir="/tmp")).resolve()
+    os.chmod(path, 0o700)
+    return path
+
+
+def _make_git_ws(path: Path) -> Path:
+    path.mkdir(parents=True, exist_ok=True)
+    (path / ".git").mkdir()
+    return path.resolve()
+
+
+def test_write_local_configs_creates_private_state_and_guardian_defaults(tmp_path: Path) -> None:
+    state_dir = _make_state_dir()
+    ws = _make_git_ws(tmp_path / "repo")
+    try:
+        cfg_path, workers_path = write_local_configs(state_dir, {"repo": ws})
+        assert cfg_path == state_dir / "supervisor.toml"
+        assert workers_path == state_dir / "workers.toml"
+        assert (os.stat(state_dir).st_mode & 0o777) == 0o700
+
+        cfg = load_config(cfg_path)
+        assert cfg.guardian_enabled is True
+        assert cfg.workspaces == {"repo": ws}
+        assert cfg.workers_config == workers_path
+        workers_text = workers_path.read_text(encoding="utf-8")
+        assert 'name = "agy"' in workers_text
+        assert 'kind = "agy"' in workers_text
+    finally:
+        shutil.rmtree(state_dir, ignore_errors=True)
+
+
+def test_parse_workspace_arg_rejects_invalid_and_non_git(tmp_path: Path) -> None:
+    with pytest.raises(ValueError):
+        parse_workspace_arg("missing-equals")
+    non_git = tmp_path / "plain"
+    non_git.mkdir()
+    with pytest.raises(ValueError):
+        parse_workspace_arg(f"plain={non_git}")
+    ws = _make_git_ws(tmp_path / "gitws")
+    alias, resolved = parse_workspace_arg(f"w1={ws}")
+    assert alias == "w1"
+    assert resolved == ws
+
+
+def test_local_supervisor_session_starts_waits_and_stops_cleanly(tmp_path: Path) -> None:
+    state_dir = _make_state_dir()
+    ws = _make_git_ws(tmp_path / "repo")
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(Path(__file__).resolve().parents[1] / "src")
+    try:
+        with LocalSupervisorSession(
+            {"repo": ws},
+            state_dir=state_dir,
+            heartbeat_interval=0.05,
+        ) as session:
+            client = session.client
+            assert client is not None
+            ping = client.ping()
+            assert ping["journal_healthy"] is True
+            assert isinstance(ping["supervisor_pid"], int)
+            targets = client.targets()
+            assert targets["workspaces"] == ["repo"]
+            assert any(w["name"] == "agy" for w in targets["workers"])
+            mcp_cmd = session.mcp_command()
+            assert "--supervisor-socket" in mcp_cmd
+            assert str(session.socket_path) in mcp_cmd
+            assert (state_dir / "supervisor.stdout.log").exists()
+            assert (state_dir / "supervisor.stderr.log").exists()
+        with pytest.raises(SupervisorUnavailable):
+            client.ping()
+    finally:
+        shutil.rmtree(state_dir, ignore_errors=True)
+
+
+def test_local_cli_up_status_stop_and_run(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    state_dir = _make_state_dir()
+    ws = _make_git_ws(tmp_path / "repo")
+    try:
+        assert local_main(
+            [
+                "up",
+                "--state-dir",
+                str(state_dir),
+                "--workspace",
+                f"repo={ws}",
+                "--heartbeat-interval",
+                "0.05",
+            ]
+        ) == 0
+        up_out = json.loads(capsys.readouterr().out)
+        assert up_out["state_dir"] == str(state_dir)
+        assert Path(up_out["socket_path"]).exists()
+
+        assert local_main(["status", "--state-dir", str(state_dir)]) == 0
+        st_out = json.loads(capsys.readouterr().out)
+        assert st_out["ping"]["journal_healthy"] is True
+
+        assert local_main(["stop", "--state-dir", str(state_dir)]) == 0
+        stop_out = json.loads(capsys.readouterr().out)
+        assert stop_out["stopping"] is True
+
+        # Wait briefly for background process to unlink socket and exit cleanly.
+        state_dir2 = _make_state_dir()
+        try:
+            rc = local_main(
+                [
+                    "run",
+                    "--state-dir",
+                    str(state_dir2),
+                    "--workspace",
+                    f"repo={ws}",
+                    "--heartbeat-interval",
+                    "0.05",
+                    "--",
+                    sys.executable,
+                    "-c",
+                    "import os; assert os.environ['SWITCHYARD_SUPERVISOR_SOCKET'].endswith('supervisor.sock')",
+                ]
+            )
+            assert rc == 0
+        finally:
+            shutil.rmtree(state_dir2, ignore_errors=True)
+    finally:
+        shutil.rmtree(state_dir, ignore_errors=True)
+
+
+def test_up_and_run_reject_occupied_state_dir_without_modifying_configs_or_stopping_existing(
+    tmp_path: Path,
+) -> None:
+    state_dir = _make_state_dir()
+    ws_a = _make_git_ws(tmp_path / "repo_a")
+    ws_b = _make_git_ws(tmp_path / "repo_b")
+    try:
+        with LocalSupervisorSession(
+            {"repo_a": ws_a},
+            state_dir=state_dir,
+            heartbeat_interval=0.05,
+        ) as session_a:
+            assert session_a.client is not None
+            ping_before = session_a.client.ping()
+            sup_toml_before = (state_dir / "supervisor.toml").read_bytes()
+            workers_toml_before = (state_dir / "workers.toml").read_bytes()
+
+            with pytest.raises(RuntimeError, match="occupied"):
+                local_main(
+                    [
+                        "up",
+                        "--state-dir",
+                        str(state_dir),
+                        "--workspace",
+                        f"repo_b={ws_b}",
+                    ]
+                )
+
+            with pytest.raises(RuntimeError, match="occupied"):
+                local_main(
+                    [
+                        "run",
+                        "--state-dir",
+                        str(state_dir),
+                        "--workspace",
+                        f"repo_b={ws_b}",
+                        "--",
+                        sys.executable,
+                        "-c",
+                        "pass",
+                    ]
+                )
+
+            newcomer = LocalSupervisorSession(
+                {"repo_b": ws_b},
+                state_dir=state_dir,
+                heartbeat_interval=0.05,
+            )
+            with pytest.raises(RuntimeError, match="occupied"):
+                newcomer.start()
+            newcomer.stop()
+
+            ping_after = session_a.client.ping()
+            assert ping_after["supervisor_pid"] == ping_before["supervisor_pid"]
+            assert ping_after["supervisor_generation"] == ping_before["supervisor_generation"]
+            assert (state_dir / "supervisor.toml").read_bytes() == sup_toml_before
+            assert (state_dir / "workers.toml").read_bytes() == workers_toml_before
+    finally:
+        shutil.rmtree(state_dir, ignore_errors=True)
+
+
+def test_concurrent_launchers_on_same_state_dir_are_serialized(tmp_path: Path) -> None:
+    state_dir = _make_state_dir()
+    ws_a = _make_git_ws(tmp_path / "repo_a")
+    ws_b = _make_git_ws(tmp_path / "repo_b")
+    barrier = threading.Barrier(2)
+    results: list[tuple[str, LocalSupervisorSession | None, BaseException | None]] = []
+    lock = threading.Lock()
+
+    def _launch(name: str, workspaces: dict[str, Path]) -> None:
+        session = LocalSupervisorSession(workspaces, state_dir=state_dir, heartbeat_interval=0.05)
+        barrier.wait(timeout=5.0)
+        try:
+            session.start()
+            with lock:
+                results.append((name, session, None))
+        except BaseException as exc:
+            session.stop()
+            with lock:
+                results.append((name, None, exc))
+
+    t1 = threading.Thread(target=_launch, args=("a", {"repo_a": ws_a}))
+    t2 = threading.Thread(target=_launch, args=("b", {"repo_b": ws_b}))
+    try:
+        t1.start()
+        t2.start()
+        t1.join(timeout=15.0)
+        t2.join(timeout=15.0)
+        winners = [r for r in results if r[1] is not None]
+        losers = [r for r in results if r[2] is not None]
+        assert len(winners) == 1
+        assert len(losers) == 1
+        winner_session = winners[0][1]
+        assert winner_session is not None
+        assert winner_session.client is not None
+        assert winner_session.client.ping()["journal_healthy"] is True
+        winner_session.stop()
+    finally:
+        for _, sess, _ in results:
+            if sess is not None:
+                sess.stop()
+        shutil.rmtree(state_dir, ignore_errors=True)
+
+
+def test_helper_and_direct_server_run_coordinate_lock_across_config_write(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Direct ``server run`` cannot claim state_dir between helper lock check and config write."""
+    from switchyard.supervisor import local as local_mod
+
+    state_dir = _make_state_dir()
+    ws_a = _make_git_ws(tmp_path / "repo_a")
+    ws_b = _make_git_ws(tmp_path / "repo_b")
+    try:
+        cfg_a, _ = write_local_configs(state_dir, {"repo_a": ws_a}, heartbeat_interval=0.05)
+
+        entered = threading.Event()
+        proceed = threading.Event()
+        real_write = local_mod.write_local_configs
+
+        def _paused_write(*args, **kwargs):
+            entered.set()
+            assert proceed.wait(timeout=10.0)
+            return real_write(*args, **kwargs)
+
+        monkeypatch.setattr(local_mod, "write_local_configs", _paused_write)
+
+        helper_result: list[tuple[LocalSupervisorSession | None, BaseException | None]] = []
+
+        def _run_helper() -> None:
+            sess = LocalSupervisorSession({"repo_b": ws_b}, state_dir=state_dir, heartbeat_interval=0.05)
+            try:
+                sess.start()
+                helper_result.append((sess, None))
+            except BaseException as exc:
+                sess.stop()
+                helper_result.append((None, exc))
+
+        t = threading.Thread(target=_run_helper)
+        t.start()
+        try:
+            assert entered.wait(timeout=5.0)
+            # Helper holds supervisor.lock; a direct `server run` must fail closed.
+            direct_proc = subprocess.Popen(
+                [sys.executable, "-m", "switchyard.supervisor.server", "run", "--config", str(cfg_a)],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            _, direct_err = direct_proc.communicate(timeout=5.0)
+            assert direct_proc.returncode != 0
+            assert "another supervisor owns this state directory" in direct_err
+
+            proceed.set()
+            t.join(timeout=10.0)
+            assert len(helper_result) == 1
+            sess, err = helper_result[0]
+            assert err is None
+            assert sess is not None
+            assert sess.client is not None
+            assert sess.client.ping()["journal_healthy"] is True
+            expected_sup_toml = (state_dir / "supervisor.toml").read_bytes()
+            expected_workers_toml = (state_dir / "workers.toml").read_bytes()
+            assert str(ws_b) in expected_sup_toml.decode("utf-8")
+            assert (state_dir / "supervisor.toml").read_bytes() == expected_sup_toml
+            assert (state_dir / "workers.toml").read_bytes() == expected_workers_toml
+            sess.stop()
+        finally:
+            proceed.set()
+            t.join(timeout=5.0)
+    finally:
+        shutil.rmtree(state_dir, ignore_errors=True)
+
+
+def test_inherited_unowned_lock_fd_is_rejected_before_touching_socket(tmp_path: Path) -> None:
+    """A second startup given a separately opened supervisor.lock fd must fail flock()."""
+    state_dir = _make_state_dir()
+    ws = _make_git_ws(tmp_path / "repo")
+    try:
+        with LocalSupervisorSession(
+            {"repo": ws},
+            state_dir=state_dir,
+            heartbeat_interval=0.05,
+        ) as session_a:
+            assert session_a.client is not None
+            ping_before = session_a.client.ping()
+            sock_stat_before = os.lstat(session_a.socket_path)
+
+            sep_fd = os.open(state_dir / "supervisor.lock", os.O_RDWR)
+            os.set_inheritable(sep_fd, True)
+            try:
+                env = os.environ.copy()
+                env["SWITCHYARD_SUPERVISOR_LOCK_FD"] = str(sep_fd)
+                proc2 = subprocess.Popen(
+                    [
+                        sys.executable,
+                        "-m",
+                        "switchyard.supervisor.server",
+                        "run",
+                        "--config",
+                        str(session_a.config_path),
+                    ],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    env=env,
+                    pass_fds=(sep_fd,),
+                )
+            finally:
+                os.close(sep_fd)
+
+            _, err2 = proc2.communicate(timeout=5.0)
+            assert proc2.returncode != 0
+            assert "another supervisor owns this state directory" in err2
+
+            sock_stat_after = os.lstat(session_a.socket_path)
+            assert (sock_stat_after.st_dev, sock_stat_after.st_ino) == (
+                sock_stat_before.st_dev,
+                sock_stat_before.st_ino,
+            )
+            ping_after = session_a.client.ping()
+            assert ping_after["supervisor_pid"] == ping_before["supervisor_pid"]
+            assert ping_after["supervisor_generation"] == ping_before["supervisor_generation"]
+    finally:
+        shutil.rmtree(state_dir, ignore_errors=True)
