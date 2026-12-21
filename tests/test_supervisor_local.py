@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 
 import pytest
 
@@ -76,18 +77,21 @@ def test_local_supervisor_session_starts_waits_and_stops_cleanly(tmp_path: Path)
             state_dir=state_dir,
             heartbeat_interval=0.05,
         ) as session:
-            assert session.client is not None
-            ping = session.client.ping()
+            client = session.client
+            assert client is not None
+            ping = client.ping()
             assert ping["journal_healthy"] is True
             assert isinstance(ping["supervisor_pid"], int)
-            targets = session.client.targets()
+            targets = client.targets()
             assert targets["workspaces"] == ["repo"]
             assert any(w["name"] == "agy" for w in targets["workers"])
             mcp_cmd = session.mcp_command()
             assert "--supervisor-socket" in mcp_cmd
             assert str(session.socket_path) in mcp_cmd
+            assert (state_dir / "supervisor.stdout.log").exists()
+            assert (state_dir / "supervisor.stderr.log").exists()
         with pytest.raises(SupervisorUnavailable):
-            session.client.ping()
+            client.ping()
     finally:
         shutil.rmtree(state_dir, ignore_errors=True)
 
@@ -141,4 +145,108 @@ def test_local_cli_up_status_stop_and_run(tmp_path: Path, capsys: pytest.Capture
         finally:
             shutil.rmtree(state_dir2, ignore_errors=True)
     finally:
+        shutil.rmtree(state_dir, ignore_errors=True)
+
+
+def test_up_and_run_reject_occupied_state_dir_without_modifying_configs_or_stopping_existing(
+    tmp_path: Path,
+) -> None:
+    state_dir = _make_state_dir()
+    ws_a = _make_git_ws(tmp_path / "repo_a")
+    ws_b = _make_git_ws(tmp_path / "repo_b")
+    try:
+        with LocalSupervisorSession(
+            {"repo_a": ws_a},
+            state_dir=state_dir,
+            heartbeat_interval=0.05,
+        ) as session_a:
+            assert session_a.client is not None
+            ping_before = session_a.client.ping()
+            sup_toml_before = (state_dir / "supervisor.toml").read_bytes()
+            workers_toml_before = (state_dir / "workers.toml").read_bytes()
+
+            with pytest.raises(RuntimeError, match="occupied"):
+                local_main(
+                    [
+                        "up",
+                        "--state-dir",
+                        str(state_dir),
+                        "--workspace",
+                        f"repo_b={ws_b}",
+                    ]
+                )
+
+            with pytest.raises(RuntimeError, match="occupied"):
+                local_main(
+                    [
+                        "run",
+                        "--state-dir",
+                        str(state_dir),
+                        "--workspace",
+                        f"repo_b={ws_b}",
+                        "--",
+                        sys.executable,
+                        "-c",
+                        "pass",
+                    ]
+                )
+
+            newcomer = LocalSupervisorSession(
+                {"repo_b": ws_b},
+                state_dir=state_dir,
+                heartbeat_interval=0.05,
+            )
+            with pytest.raises(RuntimeError, match="occupied"):
+                newcomer.start()
+            newcomer.stop()
+
+            ping_after = session_a.client.ping()
+            assert ping_after["supervisor_pid"] == ping_before["supervisor_pid"]
+            assert ping_after["supervisor_generation"] == ping_before["supervisor_generation"]
+            assert (state_dir / "supervisor.toml").read_bytes() == sup_toml_before
+            assert (state_dir / "workers.toml").read_bytes() == workers_toml_before
+    finally:
+        shutil.rmtree(state_dir, ignore_errors=True)
+
+
+def test_concurrent_launchers_on_same_state_dir_are_serialized(tmp_path: Path) -> None:
+    state_dir = _make_state_dir()
+    ws_a = _make_git_ws(tmp_path / "repo_a")
+    ws_b = _make_git_ws(tmp_path / "repo_b")
+    barrier = threading.Barrier(2)
+    results: list[tuple[str, LocalSupervisorSession | None, BaseException | None]] = []
+    lock = threading.Lock()
+
+    def _launch(name: str, workspaces: dict[str, Path]) -> None:
+        session = LocalSupervisorSession(workspaces, state_dir=state_dir, heartbeat_interval=0.05)
+        barrier.wait(timeout=5.0)
+        try:
+            session.start()
+            with lock:
+                results.append((name, session, None))
+        except BaseException as exc:
+            session.stop()
+            with lock:
+                results.append((name, None, exc))
+
+    t1 = threading.Thread(target=_launch, args=("a", {"repo_a": ws_a}))
+    t2 = threading.Thread(target=_launch, args=("b", {"repo_b": ws_b}))
+    try:
+        t1.start()
+        t2.start()
+        t1.join(timeout=15.0)
+        t2.join(timeout=15.0)
+        winners = [r for r in results if r[1] is not None]
+        losers = [r for r in results if r[2] is not None]
+        assert len(winners) == 1
+        assert len(losers) == 1
+        winner_session = winners[0][1]
+        assert winner_session is not None
+        assert winner_session.client is not None
+        assert winner_session.client.ping()["journal_healthy"] is True
+        winner_session.stop()
+    finally:
+        for _, sess, _ in results:
+            if sess is not None:
+                sess.stop()
         shutil.rmtree(state_dir, ignore_errors=True)
