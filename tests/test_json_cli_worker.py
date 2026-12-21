@@ -53,7 +53,7 @@ import sys,os,json
 from pathlib import Path
 args = sys.argv[1:]
 prompt = sys.stdin.read() if args[-1] == '-' else args[-1]
-Path('invocation.json').write_text(json.dumps({'args':args,'prompt':prompt,'cwd':os.getcwd()}))
+Path('invocation.json').write_text(json.dumps({'args':args,'prompt':prompt,'cwd':os.getcwd(),'pwd':os.environ.get('PWD')}))
 if args[0] == 'exec':
     print(json.dumps({'type':'item.completed','item':{'type':'agent_message','text':'ok'}}))
     print(json.dumps({'type':'turn.completed'}))
@@ -68,10 +68,13 @@ else:
     assert result.success and result.output == "ok"
     invocation = json.loads((tmp_path / "invocation.json").read_text())
     assert invocation["prompt"] == prompt and invocation["cwd"] == str(tmp_path)
+    assert invocation["pwd"] == str(tmp_path)
     assert not (tmp_path / "SHOULD_NOT_EXIST").exists()
     args = invocation["args"]
     assert args[args.index("--model")+1] == "provider/model"
     assert "--dangerously-bypass-approvals-and-sandbox" not in args and "--auto" not in args
+    if cls is OpenCodeWorker:
+        assert "--standalone" in args
 
 
 @pytest.mark.asyncio
@@ -88,6 +91,18 @@ async def test_timeout_nonzero_and_missing_binary(tmp_path, cls):
     script.write_text("#!/usr/bin/env python3\nimport sys\nprint('PRIVATE_SENTINEL',file=sys.stderr)\nsys.exit(9)\n")
     result = await make_worker(cls, bin_path=str(script)).execute(Task(prompt="x"))
     assert not result.success and "PRIVATE_SENTINEL" not in result.output
+
+
+def test_supervisor_opencode_worker_command_uses_standalone(tmp_path):
+    from switchyard.supervisor.server import _worker_command
+
+    worker = make_worker(OpenCodeWorker, bin_path="opencode", model="provider/model")
+    cmd, stdin_bytes = _worker_command(worker, tmp_path, "Check workspace")
+    assert stdin_bytes is None
+    assert "--standalone" in cmd
+    assert cmd[cmd.index("--model") + 1] == "provider/model"
+    assert cmd[-1] == "Check workspace"
+    assert "--auto" not in cmd
 
 
 @pytest.mark.parametrize("kind,cls", [("codex", CodexWorker), ("opencode", OpenCodeWorker)])

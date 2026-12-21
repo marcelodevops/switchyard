@@ -18,6 +18,7 @@ import pytest
 from switchyard.supervisor import (
     OutputStorageError, ProtocolError, Supervisor, SupervisorClient, identity, load_config, receipt,
 )
+from switchyard.supervisor import server as server_module
 
 
 def _make_state_dir() -> Path:
@@ -359,6 +360,61 @@ def test_orphaned_descendant_keeps_quarantine_and_unfinalized_output(tmp_path: P
             except OSError:
                 pass
         shutil.rmtree(state_dir, ignore_errors=True)
+
+
+def test_short_lived_worker_descendant_drain_is_not_orphaned(tmp_path: Path) -> None:
+    """A helper child that exits within the drain grace does not make a clean worker orphaned."""
+    state_dir = _make_state_dir()
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    (workspace / ".git").mkdir()
+    worker_bin = _make_worker_script(
+        tmp_path / "worker_short_child.py",
+        "import os, subprocess, sys\n"
+        "assert os.environ.get('PWD') == os.getcwd(), (os.environ.get('PWD'), os.getcwd())\n"
+        "subprocess.Popen(\n"
+        "    [sys.executable, '-c', 'import time; time.sleep(0.3)'],\n"
+        "    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,\n"
+        ")\n"
+        "print('leader done', flush=True)\n",
+    )
+    workers_cfg = _write_workers_toml(tmp_path / "workers.toml", worker_bin)
+    cfg_path = _write_supervisor_toml(state_dir, workspace, workers_cfg)
+
+    try:
+        proc, client = _start_supervisor_proc(cfg_path, state_dir)
+        try:
+            sub = client.submit("fake-agy", "w1", "short-lived helper")
+            res = client.wait(sub["job_id"], timeout_seconds=10.0)
+            assert res["state"] == "succeeded"
+            assert res["quarantined"] is False
+            assert res["finalized"] is True
+            assert "leader done" in res["output"]
+            assert res["execution_evidence"] == {"exit_code": 0, "pre_exec_refusal": False}
+        finally:
+            _stop_proc(proc, client)
+    finally:
+        shutil.rmtree(state_dir, ignore_errors=True)
+
+
+def test_drain_check_is_nonblocking_and_deadline_bounded(monkeypatch) -> None:
+    """Online drain checks record a deadline and return immediately for the periodic loop."""
+    sup = Supervisor.__new__(Supervisor)
+    sup._drain_deadlines = {}
+    monkeypatch.setattr(server_module, "_group_exists", lambda pgid: True)
+    monkeypatch.setattr(server_module, "ORPHAN_DRAIN_SECONDS", 0.05)
+
+    started = time.monotonic()
+    assert sup._drain_state("job-drain", "worker", 12345) == "pending"
+    assert time.monotonic() - started < 0.05
+    assert sup._drain_state("job-drain", "worker", 12345) == "pending"
+
+    time.sleep(0.07)
+    assert sup._drain_state("job-drain", "worker", 12345) == "expired"
+    assert ("job-drain", "worker") not in sup._drain_deadlines
+
+    monkeypatch.setattr(server_module, "_group_exists", lambda pgid: False)
+    assert sup._drain_state("job-drain", "worker", 12345) == "drained"
 
 
 def test_missing_binary_and_unhealthy_journal_fail_closed(tmp_path: Path) -> None:

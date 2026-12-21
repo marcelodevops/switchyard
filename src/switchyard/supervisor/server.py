@@ -63,6 +63,7 @@ COLLECTOR_READY_WAIT = 5.0
 TERM_GRACE_SECONDS = 2.0
 KILL_GRACE_SECONDS = 2.0
 TERMINATION_WAIT = 2.0
+ORPHAN_DRAIN_SECONDS = 2.0
 
 
 def _worker_command(worker, root: Path, prompt: str) -> tuple[list[str], bytes | None]:
@@ -97,7 +98,7 @@ def _worker_command(worker, root: Path, prompt: str) -> tuple[list[str], bytes |
         cmd.append("-")
         return cmd, prompt.encode("utf-8")
     if isinstance(worker, OpenCodeWorker):
-        cmd = [resolved_bin, "run", "--format", "json"]
+        cmd = [resolved_bin, "run", "--standalone", "--format", "json"]
         if worker.model:
             cmd.extend(["--model", worker.model])
         cmd.extend(["--", prompt])
@@ -456,6 +457,8 @@ class Supervisor:
             self._guardian_recovery_task: asyncio.Task | None = None
             self._pending_guardian_jobs: dict[str, Path] = {}
             self._pending_guardian_deadlines: dict[str, float] = {}
+            self._pending_legacy_drains: dict[str, dict] = {}
+            self._drain_deadlines: dict[tuple[str, str], float] = {}
             self._server: asyncio.AbstractServer | None = None
             self._recover_on_startup()
         except BaseException:
@@ -523,6 +526,32 @@ class Supervisor:
                 verdict.receipt.pid, verdict.receipt.start_token, verdict.receipt.tag
             )
         return verdict, ident
+
+    def _drain_state(self, job_id: str, role: str, pgid: int) -> str:
+        """Nonblocking process-group drain check driven by the recovery loop.
+
+        A just-exited worker can still have a short-lived helper child inside
+        its process group.  Record a deadline on first observation and let the
+        periodic recovery loop recheck until the group drains or the grace
+        expires; descendants that remain past the deadline keep quarantine.
+        """
+        if not _group_exists(pgid):
+            self._drain_deadlines.pop((job_id, role), None)
+            return "drained"
+        key = (job_id, role)
+        now = time.monotonic()
+        deadline = self._drain_deadlines.get(key)
+        if deadline is None:
+            self._drain_deadlines[key] = now + ORPHAN_DRAIN_SECONDS
+            return "pending"
+        if now < deadline:
+            return "pending"
+        self._drain_deadlines.pop(key, None)
+        return "expired"
+
+    def _clear_drain_deadlines(self, job_id: str) -> None:
+        for key in [k for k in self._drain_deadlines if k[0] == job_id]:
+            self._drain_deadlines.pop(key, None)
 
     def _recover_guardian_job(self, row, root: Path) -> bool:
         """Recover a guardian-backed job from persisted execution evidence.
@@ -617,7 +646,10 @@ class Supervisor:
                     " evidence; outcome unknown, not replayed, workspace quarantined"
                 )
                 return "quarantined"
-            if _group_exists(worker_pid):
+            drain = self._drain_state(job_id, "worker", worker_pid)
+            if drain == "pending":
+                return "retry"
+            if drain == "expired":
                 exit_code = (
                     rec.evidence.termination.get("exit_code")
                     if isinstance(rec.evidence.termination, dict)
@@ -635,12 +667,16 @@ class Supervisor:
                 return "done"
 
         g_pid = rec.guardian.get("pid") if isinstance(rec.guardian, dict) else None
-        if isinstance(g_pid, int) and not isinstance(g_pid, bool) and g_pid > 0 and _group_exists(g_pid):
-            _ensure_unknown(
-                f"guardian process group {g_pid} still exists; outcome unknown,"
-                " not replayed, workspace quarantined"
-            )
-            return "retry"
+        if isinstance(g_pid, int) and not isinstance(g_pid, bool) and g_pid > 0:
+            drain = self._drain_state(job_id, "guardian", g_pid)
+            if drain == "pending":
+                return "retry"
+            if drain == "expired":
+                _ensure_unknown(
+                    f"guardian process group {g_pid} still exists after drain grace;"
+                    " outcome unknown, not replayed, workspace quarantined"
+                )
+                return "quarantined"
 
         c_rec = collector.read_collector_record(
             self.output_store.output_dir, job_id, require_confirmed=True
@@ -992,19 +1028,150 @@ class Supervisor:
             self._write_heartbeat("running")
             await asyncio.sleep(self.config.heartbeat_interval)
 
+    def _ensure_recovery_loop(self) -> None:
+        if not (self._pending_guardian_jobs or self._pending_legacy_drains):
+            return
+        if self._guardian_recovery_task is not None and not self._guardian_recovery_task.done():
+            return
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        self._guardian_recovery_task = asyncio.create_task(self._guardian_recovery_loop())
+
+    def _defer_guardian_drain(self, job_id: str, root: Path) -> None:
+        if job_id not in self._pending_guardian_jobs:
+            self._pending_guardian_jobs[job_id] = root
+            self._pending_guardian_deadlines.setdefault(
+                job_id, time.monotonic() + self.config.guardian_recovery_timeout
+            )
+        self._ensure_recovery_loop()
+
+    def _defer_legacy_drain(
+        self,
+        job_id: str,
+        root: Path,
+        pgid: int,
+        collector_proc: subprocess.Popen,
+        exit_code: int,
+    ) -> None:
+        self._pending_legacy_drains[job_id] = {
+            "root": root,
+            "pgid": pgid,
+            "collector_proc": collector_proc,
+            "exit_code": exit_code,
+        }
+        self._ensure_recovery_loop()
+
+    def _recheck_legacy_drains_once(self) -> None:
+        for job_id, entry in list(self._pending_legacy_drains.items()):
+            if not self.journal_healthy or job_id in self.unpersisted_jobs:
+                self._pending_legacy_drains.pop(job_id, None)
+                self._clear_drain_deadlines(job_id)
+                continue
+            row = self.store.get(job_id)
+            if (
+                row is None
+                or row["forgotten"]
+                or row["state"] not in ("queued", "running", "unknown")
+            ):
+                self._pending_legacy_drains.pop(job_id, None)
+                self._clear_drain_deadlines(job_id)
+                continue
+            drain = self._drain_state(job_id, "worker", entry["pgid"])
+            if drain == "pending":
+                continue
+            self._pending_legacy_drains.pop(job_id, None)
+            self._clear_drain_deadlines(job_id)
+            exit_code = entry["exit_code"]
+            if drain == "expired":
+                self._persist_transition(
+                    job_id,
+                    "orphaned",
+                    "",
+                    False,
+                    f"worker exited with code {exit_code} while descendants remain"
+                    " active in its process group; workspace quarantined, not replayed",
+                    exit_code=exit_code,
+                )
+                continue
+            collector_proc = entry["collector_proc"]
+            if collector_proc.poll() is None:
+                current = self.store.get(job_id)
+                if current is None or current["state"] not in UNRESOLVED_STATES:
+                    self._persist_transition(
+                        job_id,
+                        "unknown",
+                        "",
+                        False,
+                        "worker exited while output collector had not yet observed EOF;"
+                        " output not finalized and workspace quarantined",
+                        exit_code=exit_code,
+                    )
+                continue
+            c_rec = collector.read_collector_record(self.output_store.output_dir, job_id)
+            c_status = (c_rec or {}).get("status")
+            try:
+                meta = self.output_store.metadata(job_id)
+            except OutputStorageError:
+                meta = None
+            if (
+                collector_proc.returncode != collector.EXIT_OK
+                or (c_status is not None and c_status != "exited_ok")
+                or meta is None
+                or not meta["finalized"]
+            ):
+                self.output_healthy = False
+                self._output_failures.add(job_id)
+                current = self.store.get(job_id)
+                if current is None or current["state"] not in UNRESOLVED_STATES:
+                    self._persist_transition(
+                        job_id,
+                        "unknown",
+                        "",
+                        False,
+                        f"output collector failed or output incomplete ({c_status or collector_proc.returncode});"
+                        " worker outcome unconfirmed",
+                        exit_code=exit_code,
+                        collector_state=c_status or "failed",
+                    )
+                continue
+            current = self.store.get(job_id)
+            if current is not None and current["state"] in UNRESOLVED_STATES:
+                continue
+            state = "succeeded" if exit_code == 0 else "failed"
+            reason = (
+                f"worker exited with code {exit_code};"
+                " output is an unverified worker report"
+            )
+            if self._persist_transition(
+                job_id,
+                state,
+                "",
+                bool(meta["truncated"]),
+                reason,
+                exit_code=exit_code,
+                collector_state="exited_ok",
+            ):
+                self._release(entry["root"], job_id)
+
     def _recheck_guardian_jobs_once(self) -> int:
-        if not self.journal_healthy or not self._pending_guardian_jobs:
+        if not self.journal_healthy or not (
+            self._pending_guardian_jobs or self._pending_legacy_drains
+        ):
             return 0
         now = time.monotonic()
         for job_id, root in list(self._pending_guardian_jobs.items()):
             if not self.journal_healthy or job_id in self.unpersisted_jobs:
                 self._pending_guardian_jobs.pop(job_id, None)
                 self._pending_guardian_deadlines.pop(job_id, None)
+                self._clear_drain_deadlines(job_id)
                 continue
             deadline = self._pending_guardian_deadlines.get(job_id)
             if deadline is not None and now >= deadline:
                 self._pending_guardian_jobs.pop(job_id, None)
                 self._pending_guardian_deadlines.pop(job_id, None)
+                self._clear_drain_deadlines(job_id)
                 continue
             row = self.store.get(job_id)
             if (
@@ -1014,15 +1181,22 @@ class Supervisor:
             ):
                 self._pending_guardian_jobs.pop(job_id, None)
                 self._pending_guardian_deadlines.pop(job_id, None)
+                self._clear_drain_deadlines(job_id)
                 continue
             status = self._recover_guardian_job_status(row, root)
             if status != "retry":
                 self._pending_guardian_jobs.pop(job_id, None)
                 self._pending_guardian_deadlines.pop(job_id, None)
-        return len(self._pending_guardian_jobs)
+                self._clear_drain_deadlines(job_id)
+        self._recheck_legacy_drains_once()
+        return len(self._pending_guardian_jobs) + len(self._pending_legacy_drains)
 
     async def _guardian_recovery_loop(self) -> None:
-        while self._pending_guardian_jobs and self.journal_healthy and not self.stop_event.is_set():
+        while (
+            (self._pending_guardian_jobs or self._pending_legacy_drains)
+            and self.journal_healthy
+            and not self.stop_event.is_set()
+        ):
             await asyncio.sleep(self.config.heartbeat_interval)
             if self.stop_event.is_set():
                 break
@@ -1467,7 +1641,7 @@ class Supervisor:
 
         receipt_path = Path(prep["receipt_path"])
         receipt_path.unlink(missing_ok=True)
-        env = {**os.environ, **prep["env"]}
+        env = {**os.environ, **prep["env"], "PWD": str(root)}
 
         collector_log_path = self.output_store.output_dir / f"{job_id}.collector.log"
         read_fd, write_fd = os.pipe()
@@ -1919,7 +2093,7 @@ class Supervisor:
         collector_proc: subprocess.Popen,
         *,
         subject: str,
-    ) -> tuple[int, dict, str | None] | None:
+    ) -> tuple[str, int, dict | None, str | None] | None:
         collector_death_handled = False
         while True:
             exit_code = popen.poll()
@@ -1967,18 +2141,11 @@ class Supervisor:
             await asyncio.sleep(0.02)
 
         if _group_exists(popen.pid):
-            # Descendants remain active in the process group: do NOT finalize
-            # output and do NOT release workspace quarantine.
-            self._persist_transition(
-                job_id,
-                "orphaned",
-                "",
-                False,
-                f"{subject} exited with code {exit_code} while descendants remain"
-                " active in its process group; workspace quarantined, not replayed",
-                exit_code=exit_code,
-            )
-            return None
+            # Nonblocking: a short-lived descendant may still be draining inside
+            # the group.  Hand the group to the periodic recovery loop, which
+            # rechecks it until the drain deadline and keeps quarantine if any
+            # descendant remains afterwards.
+            return "drain_pending", exit_code, None, None
 
         if collector_proc.poll() is None:
             current = self.store.get(job_id)
@@ -2022,7 +2189,7 @@ class Supervisor:
                     collector_state=c_status or "failed",
                 )
             return None
-        return exit_code, meta, c_status
+        return "ready", exit_code, meta, c_status
 
     async def _monitor_guardian(
         self,
@@ -2037,7 +2204,10 @@ class Supervisor:
             )
             if awaited is None:
                 return
-            _guardian_exit, meta, _c_status = awaited
+            kind, _guardian_exit, meta, _c_status = awaited
+            if kind == "drain_pending":
+                self._defer_guardian_drain(job_id, root)
+                return
 
             ev = await asyncio.to_thread(
                 execution_evidence.inspect, self.config.state_dir, job_id
@@ -2081,7 +2251,11 @@ class Supervisor:
                         collector_state="exited_ok",
                     )
                     return
-                if _group_exists(worker_pid):
+                drain = self._drain_state(job_id, "worker", worker_pid)
+                if drain == "pending":
+                    self._defer_guardian_drain(job_id, root)
+                    return
+                if drain == "expired":
                     exit_code = (
                         ev.termination.get("exit_code")
                         if isinstance(ev.termination, dict)
@@ -2160,7 +2334,10 @@ class Supervisor:
             )
             if awaited is None:
                 return
-            exit_code, meta, _c_status = awaited
+            kind, exit_code, meta, _c_status = awaited
+            if kind == "drain_pending":
+                self._defer_legacy_drain(job_id, root, popen.pid, collector_proc, exit_code)
+                return
 
             current = self.store.get(job_id)
             if current is not None and current["state"] in UNRESOLVED_STATES:

@@ -94,7 +94,7 @@ Switchyard is NOT:
 Pass `--config PATH` before the command to load workers from a TOML file. Switchyard supports six real worker kinds:
 - **`openai-compatible`**: Connects via HTTP chat completions (e.g. local Colibrì/Qwen).
 - **`codex`**: Dispatches through `codex exec` with JSONL completion checking and an explicit working directory.
-- **`opencode`**: Dispatches through `opencode run --format json`; model choice stays explicit or uses the CLI default.
+- **`opencode`**: Dispatches through `opencode run --standalone --format json`; model choice stays explicit or uses the CLI default.
 - **`agy`**: Dispatches via the local Antigravity (`agy`) CLI non-interactive print mode.
 - **`qoder`**: Dispatches via the local Qoder (`qoder`) CLI non-interactive print mode.
 - **`copilot`**: Dispatches via GitHub Copilot CLI non-interactive prompt mode.

@@ -302,6 +302,45 @@ def test_guardian_retains_quarantine_when_worker_descendant_closes_output_and_st
         shutil.rmtree(state_dir, ignore_errors=True)
 
 
+def test_guardian_completes_after_short_lived_worker_descendant_drains(
+    tmp_path: Path,
+) -> None:
+    """A guardian-backed job succeeds when a helper child drains within the grace."""
+    state_dir = _make_state_dir()
+    workspace = (tmp_path / "ws").resolve()
+    workspace.mkdir()
+    (workspace / ".git").mkdir()
+
+    worker_bin = _make_worker_script(
+        tmp_path / "agy_short_child.py",
+        "import json, subprocess, sys\n"
+        "subprocess.Popen(\n"
+        "    [sys.executable, '-c', 'import time; time.sleep(0.3)'],\n"
+        "    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,\n"
+        ")\n"
+        "print(json.dumps({'response': 'guardian-descendant-drained'}), flush=True)\n",
+    )
+    workers_cfg = _write_workers_toml(tmp_path / "workers.toml", worker_bin, kind="agy")
+    cfg_path = _write_supervisor_toml(state_dir, workspace, workers_cfg, guardian_enabled=True)
+
+    try:
+        proc, client = _start_supervisor_proc(cfg_path, state_dir)
+        try:
+            sub = client.submit("fake-worker", "w1", "spawn short-lived helper")
+            res = client.wait(sub["job_id"], timeout_seconds=10.0)
+            assert res["state"] == "succeeded"
+            assert res["verified"] is False
+            assert res["quarantined"] is False
+            assert res["finalized"] is True
+            assert "guardian-descendant-drained" in res["output"]
+            assert execution_evidence.inspect(state_dir, sub["job_id"]).outcome == "succeeded"
+            assert WorkspaceLockStore().owner(workspace) is None
+        finally:
+            _stop_proc(proc, client)
+    finally:
+        shutil.rmtree(state_dir, ignore_errors=True)
+
+
 def test_guardian_opt_in_end_to_end_completion_via_real_supervisor(tmp_path: Path) -> None:
     """Opt-in guardian_enabled = true completes end-to-end through real Supervisor UDS server."""
     state_dir = _make_state_dir()
