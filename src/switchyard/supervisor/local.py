@@ -7,7 +7,9 @@ target repository's own test environment.
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 from dataclasses import dataclass
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -15,7 +17,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from typing import Mapping, Sequence
+from typing import Iterator, Mapping, Sequence
 
 from .client import SupervisorClient
 from .server import load_config
@@ -40,6 +42,54 @@ def parse_workspace_arg(raw: str) -> tuple[str, Path]:
     return alias, path
 
 
+def _prepare_private_state_dir(state_dir: Path) -> Path:
+    if os.path.islink(state_dir):
+        raise ValueError(f"supervisor state directory must not be a symlink: {state_dir}")
+    resolved = Path(state_dir).expanduser().resolve()
+    if os.path.islink(resolved):
+        raise ValueError(f"supervisor state directory must not be a symlink: {resolved}")
+    resolved.mkdir(parents=True, exist_ok=True)
+    os.chmod(resolved, 0o700)
+    return resolved
+
+
+@contextmanager
+def _exclusive_launcher_lock(state_dir: Path) -> Iterator[None]:
+    """Serialize concurrent launchers and reject occupied state directories before config writes."""
+    resolved = _prepare_private_state_dir(state_dir)
+    launcher_lock = resolved / "launcher.lock"
+    if os.path.islink(launcher_lock):
+        raise ValueError("launcher lock must not be a symlink")
+    fd = os.open(launcher_lock, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        if os.fstat(fd).st_mode & 0o077:
+            raise ValueError("launcher lock must be private (chmod 600)")
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise RuntimeError(
+                f"another launcher is already starting a supervisor in {resolved}"
+            ) from exc
+
+        sup_lock = resolved / "supervisor.lock"
+        if os.path.islink(sup_lock):
+            raise ValueError("supervisor state lock must not be a symlink")
+        if sup_lock.exists():
+            sup_fd = os.open(sup_lock, os.O_RDONLY)
+            try:
+                try:
+                    fcntl.flock(sup_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError as exc:
+                    raise RuntimeError(
+                        f"state directory is already occupied by a running supervisor: {resolved}"
+                    ) from exc
+            finally:
+                os.close(sup_fd)
+        yield
+    finally:
+        os.close(fd)
+
+
 def write_local_configs(
     state_dir: Path,
     workspaces: Mapping[str, Path],
@@ -55,9 +105,7 @@ def write_local_configs(
     """Write ``supervisor.toml`` (and default Agy ``workers.toml`` if omitted)."""
     if not workspaces:
         raise ValueError("at least one workspace must be provided")
-    state_dir = Path(state_dir).expanduser().resolve()
-    state_dir.mkdir(parents=True, exist_ok=True)
-    os.chmod(state_dir, 0o700)
+    state_dir = _prepare_private_state_dir(state_dir)
 
     if workers_config is None:
         workers_path = state_dir / "workers.toml"
@@ -106,21 +154,104 @@ def wait_for_supervisor_ready(
     state_dir: Path,
     *,
     timeout: float = 10.0,
+    stderr_path: Path | None = None,
 ) -> SupervisorClient:
-    """Poll ``SupervisorClient.ping()`` until the supervisor is ready or exits."""
+    """Poll ``SupervisorClient.ping()`` until ``proc`` itself is ready or exits."""
     client = SupervisorClient(socket_path, state_dir)
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         if proc.poll() is not None:
-            out = proc.stdout.read() if proc.stdout else ""
-            err = proc.stderr.read() if proc.stderr else ""
-            raise RuntimeError(f"supervisor exited early ({proc.returncode}): {out}\n{err}".strip())
+            detail = ""
+            if stderr_path is not None and stderr_path.exists():
+                detail = stderr_path.read_text(encoding="utf-8", errors="replace").strip()
+            raise RuntimeError(f"supervisor exited early ({proc.returncode}): {detail}".strip())
         try:
-            client.ping()
-            return client
+            ping = client.ping()
+            if ping.get("supervisor_pid") == proc.pid and proc.poll() is None:
+                return client
         except Exception:
-            time.sleep(0.05)
-    raise RuntimeError(f"supervisor did not become ready within {timeout}s")
+            pass
+        time.sleep(0.05)
+    raise RuntimeError(f"supervisor pid {proc.pid} did not become ready within {timeout}s")
+
+
+def _stop_owned_child(proc: subprocess.Popen, client: SupervisorClient | None) -> None:
+    """Stop only the supervisor child process started by this invocation."""
+    if proc.poll() is not None:
+        return
+    if client is not None:
+        try:
+            ping = client.ping()
+            if ping.get("supervisor_pid") == proc.pid:
+                client.stop(timeout=2.0)
+                proc.wait(timeout=5)
+        except Exception:
+            pass
+    if proc.poll() is None:
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=5)
+
+
+def _launch_local_supervisor(
+    state_dir: Path,
+    workspaces: Mapping[str, Path],
+    *,
+    workers_config: Path | None = None,
+    guardian_enabled: bool = True,
+    heartbeat_interval: float = 0.25,
+    max_jobs: int = 16,
+    ready_timeout: float = 10.0,
+    python_executable: str = sys.executable,
+    detached: bool = False,
+) -> tuple[Path, Path, Path, subprocess.Popen, SupervisorClient]:
+    with _exclusive_launcher_lock(state_dir):
+        cfg_path, workers_path = write_local_configs(
+            state_dir,
+            workspaces,
+            workers_config=workers_config,
+            guardian_enabled=guardian_enabled,
+            heartbeat_interval=heartbeat_interval,
+            max_jobs=max_jobs,
+        )
+        cfg = load_config(cfg_path)
+        stdout_path = state_dir / "supervisor.stdout.log"
+        stderr_path = state_dir / "supervisor.stderr.log"
+        log_out = stdout_path.open("a", encoding="utf-8")
+        log_err = stderr_path.open("a", encoding="utf-8")
+        try:
+            proc = subprocess.Popen(
+                [
+                    python_executable,
+                    "-m",
+                    "switchyard.supervisor.server",
+                    "run",
+                    "--config",
+                    str(cfg_path),
+                ],
+                stdout=log_out,
+                stderr=log_err,
+                stdin=subprocess.DEVNULL,
+                start_new_session=detached,
+            )
+        finally:
+            log_out.close()
+            log_err.close()
+        try:
+            client = wait_for_supervisor_ready(
+                proc,
+                cfg.socket_path,
+                state_dir,
+                timeout=ready_timeout,
+                stderr_path=stderr_path,
+            )
+        except BaseException:
+            _stop_owned_child(proc, None)
+            raise
+        return cfg_path, workers_path, cfg.socket_path, proc, client
 
 
 @dataclass
@@ -141,10 +272,10 @@ class LocalSupervisorSession:
             self.state_dir = Path(tempfile.mkdtemp(prefix="sy-sup-", dir="/tmp")).resolve()
             os.chmod(self.state_dir, 0o700)
         else:
-            self.state_dir = Path(self.state_dir).expanduser().resolve()
+            self.state_dir = Path(self.state_dir).expanduser()
         self.config_path: Path | None = None
         self.workers_path: Path | None = None
-        self.socket_path: Path = self.state_dir / "supervisor.sock"
+        self.socket_path: Path = self.state_dir.resolve() / "supervisor.sock"
         self.proc: subprocess.Popen | None = None
         self.client: SupervisorClient | None = None
 
@@ -156,66 +287,36 @@ class LocalSupervisorSession:
             "--supervisor-socket",
             str(self.socket_path),
             "--supervisor-state-dir",
-            str(self.state_dir),
+            str(self.state_dir.resolve()),
         ]
 
     def start(self) -> SupervisorClient:
         assert self.state_dir is not None
-        self.config_path, self.workers_path = write_local_configs(
+        (
+            self.config_path,
+            self.workers_path,
+            self.socket_path,
+            self.proc,
+            self.client,
+        ) = _launch_local_supervisor(
             self.state_dir,
             self.workspaces,
             workers_config=self.workers_config,
             guardian_enabled=self.guardian_enabled,
             heartbeat_interval=self.heartbeat_interval,
             max_jobs=self.max_jobs,
+            ready_timeout=self.ready_timeout,
+            python_executable=self.python_executable,
+            detached=False,
         )
-        cfg = load_config(self.config_path)
-        self.socket_path = cfg.socket_path
-        self.proc = subprocess.Popen(
-            [
-                self.python_executable,
-                "-m",
-                "switchyard.supervisor.server",
-                "run",
-                "--config",
-                str(self.config_path),
-            ],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-        )
-        try:
-            self.client = wait_for_supervisor_ready(
-                self.proc,
-                self.socket_path,
-                self.state_dir,
-                timeout=self.ready_timeout,
-            )
-            return self.client
-        except BaseException:
-            self.stop()
-            raise
+        self.state_dir = self.state_dir.resolve()
+        return self.client
 
     def stop(self) -> None:
-        if self.proc is not None and self.proc.poll() is None:
-            if self.client is not None:
-                try:
-                    self.client.stop(timeout=2.0)
-                    self.proc.wait(timeout=5)
-                except Exception:
-                    pass
-            if self.proc.poll() is None:
-                self.proc.terminate()
-                try:
-                    self.proc.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    self.proc.kill()
-                    self.proc.wait(timeout=5)
         if self.proc is not None:
-            for stream in (self.proc.stdout, self.proc.stderr):
-                if stream is not None:
-                    stream.close()
+            _stop_owned_child(self.proc, self.client)
         self.proc = None
+        self.client = None
 
     def __enter__(self) -> LocalSupervisorSession:
         self.start()
@@ -274,38 +375,20 @@ def main(argv: Sequence[str] | None = None) -> int:
             if args.state_dir is None
             else args.state_dir.expanduser().resolve()
         )
-        cfg_path, workers_path = write_local_configs(
+        cfg_path, workers_path, socket_path, proc, _ = _launch_local_supervisor(
             state_dir,
             workspaces,
             workers_config=args.workers_config,
             guardian_enabled=not args.no_guardian,
             heartbeat_interval=args.heartbeat_interval,
+            ready_timeout=args.ready_timeout,
+            detached=True,
         )
-        cfg = load_config(cfg_path)
-        log_out = (state_dir / "supervisor.stdout.log").open("a", encoding="utf-8")
-        log_err = (state_dir / "supervisor.stderr.log").open("a", encoding="utf-8")
-        proc = subprocess.Popen(
-            [sys.executable, "-m", "switchyard.supervisor.server", "run", "--config", str(cfg_path)],
-            stdout=log_out,
-            stderr=log_err,
-            stdin=subprocess.DEVNULL,
-            start_new_session=True,
-        )
-        try:
-            wait_for_supervisor_ready(proc, cfg.socket_path, state_dir, timeout=args.ready_timeout)
-        except BaseException:
-            if proc.poll() is None:
-                proc.kill()
-                proc.wait(timeout=5)
-            raise
-        finally:
-            log_out.close()
-            log_err.close()
         print(
             json.dumps(
                 {
                     "state_dir": str(state_dir),
-                    "socket_path": str(cfg.socket_path),
+                    "socket_path": str(socket_path),
                     "config_path": str(cfg_path),
                     "workers_config": str(workers_path),
                     "pid": proc.pid,
@@ -314,7 +397,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                         "-m",
                         "switchyard.supervisor_mcp",
                         "--supervisor-socket",
-                        str(cfg.socket_path),
+                        str(socket_path),
                         "--supervisor-state-dir",
                         str(state_dir),
                     ],
