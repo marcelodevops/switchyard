@@ -178,6 +178,53 @@ switchyard --config workers.toml run -c reasoning --prefer-cost "What is the cap
 Without `--config`, the CLI continues to use its built-in mock-worker registry.
 Failed worker executions return an unsuccessful result and cause `run` to exit non-zero.
 
+## V1 Quickstart (Local Supervisor & MCP)
+
+For durable, guardian-backed local dispatch against Git worktrees, use the
+[local supervisor & MCP runbook](docs/local-agy-setup.md) and the reusable
+supervisor CLI (`switchyard.supervisor.local`):
+
+```bash
+# Start a guardian-enabled local supervisor (writes configs, waits for ping() readiness)
+python -m switchyard.supervisor.local up \
+  --workspace my-repo=/abs/path/to/git/worktree
+
+# Check status or stop cleanly
+python -m switchyard.supervisor.local status --state-dir /tmp/sy-sup-xxxxxx
+python -m switchyard.supervisor.local stop --state-dir /tmp/sy-sup-xxxxxx
+
+# Or run a one-shot client/MCP driver with socket & state-dir env vars exported
+python -m switchyard.supervisor.local run \
+  --workspace my-repo=/abs/path/to/git/worktree -- \
+  python your_mcp_driver.py
+```
+
+By default, `switchyard.supervisor.local` creates a private `0700` state directory,
+enables `guardian_enabled = true`, routes supervisor stdout/stderr to
+`supervisor.stdout.log` / `supervisor.stderr.log`, holds `supervisor.lock`
+across config writes and child handoff (rejecting occupied state directories
+before modifying configs), and signals only its own child on cleanup.
+
+Register `switchyard.supervisor_mcp` with your MCP client using the printed
+`--supervisor-socket` and `--supervisor-state-dir` arguments.
+
+### Tested V1 Worker Configurations
+
+- **Agy** (`kind = "agy"`, `bin_path = "agy"`, `effort = "low"`, `timeout = 120`):
+  invokes `agy --no-server -p <prompt> --output-format json`; verified on `a5a5373`
+  and in gated supervisor-`SIGKILL` restart recovery on `f922b07`.
+- **Codex** (`kind = "codex"`, `bin_path = "codex"`, `timeout = 180`):
+  invokes `codex exec --json --ephemeral --sandbox workspace-write -c mcp_servers.switchyard-dispatch.enabled=false --cd <root> -`;
+  verified in gated supervisor-`SIGKILL` restart recovery and idempotent replay on `23155c5`.
+- **OpenCode** (`kind = "opencode"`, `bin_path = "opencode"`, `timeout = 1800`):
+  invokes `opencode run --standalone --format json [--model <model>] -- <prompt>`;
+  isolated per-worktree via `--standalone` (`23155c5`), and in gated restart
+  testing the gated wrapper survived the supervisor restart and launched the
+  model session afterward.
+
+See [docs/local-agy-setup.md](docs/local-agy-setup.md) for full `workers.toml`,
+`supervisor.toml`, quarantine, restart recovery, and `switchyard-reconcile` details.
+
 ## Pipebridge dispatch (opt-in MCP server)
 
 A separate worker-dispatch server provides explicit worker/worktree selection,

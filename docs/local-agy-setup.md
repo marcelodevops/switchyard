@@ -32,6 +32,18 @@ python -m switchyard.supervisor.local run \
 
 In Python, `switchyard.supervisor.LocalSupervisorSession` provides the same config generation, readiness wait, `.client`, `.mcp_command()`, and clean teardown as a context manager. Keep target repository test environments (for example, a separate `.venv`) isolated to their own repositories.
 
+Common flags for `up` and `run`:
+- `--state-dir PATH`: Private `0700` state directory (defaults to a new `/tmp/sy-sup-*` directory).
+- `--workspace ALIAS=PATH`: Repeatable Git checkout/worktree mapping.
+- `--workers-config PATH`: Optional existing `workers.toml` (defaults to a generated local `agy` config).
+- `--no-guardian`: Disable `guardian_enabled` (enabled by default).
+- `--heartbeat-interval SECONDS` (default `0.25`) and `--ready-timeout SECONDS` (default `10.0`).
+
+Concurrency & lifecycle guarantees:
+- Holds `supervisor.lock` exclusively across config generation and passes the descriptor to the spawned child (`SWITCHYARD_SUPERVISOR_LOCK_FD`), so concurrent `up`/`run` or direct `server run` calls fail closed before modifying configs in an occupied state directory.
+- Routes supervisor stdout/stderr to `supervisor.stdout.log` and `supervisor.stderr.log` in `state_dir`.
+- Signals only the child process started by that invocation during cleanup.
+
 ## 1. Worker Configuration (`workers.toml`)
 
 Define the local `agy` worker:
@@ -151,7 +163,9 @@ switchyard-reconcile --state-db /abs/path/to/state_dir/dispatch.sqlite3 reconcil
 - Resubmitting with the same `idempotency_key` and identical request returns the original `job_id` with `created: false` and `replayed: true` (including after supervisor restarts or `dispatch_acknowledge`, where `forgotten: true` is preserved) without launching another worker.
 - Reusing an existing `idempotency_key` with a different request fails closed with `idempotency_conflict`.
 
-## 6. Verified Merged-Build Smoke Test (`a5a5373`)
+## 6. Verified Worker Configurations & Smoke Tests
+
+### Agy (`a5a5373` / `f922b07`)
 
 Verified on `origin/main` at commit `a5a5373` (macOS, disposable Git worktree, isolated `0700` state directory, `guardian_enabled = true`, `switchyard.supervisor_mcp`):
 
@@ -159,3 +173,33 @@ Verified on `origin/main` at commit `a5a5373` (macOS, disposable Git worktree, i
 - `dispatch_submit` + `dispatch_wait` (`worker = "agy"`) → `job_id = 96ec7189f5924eb28a7cea2845f7adec`, `state = "succeeded"`, `exit_code = 0`, `verified = false`, `quarantined = false`, `finalized = true`, `execution_confirmed = true`, deliverable created inside the disposable worktree
 - Resubmit with original `idempotency_key` → `job_id = 96ec7189f5924eb28a7cea2845f7adec`, `created = false`, `replayed = true`, `forgotten = false`
 - `dispatch_acknowledge` → `acknowledged = true`, `forgotten = true`
+
+### Codex (`23155c5`)
+
+```toml
+[[workers]]
+name = "codex"
+kind = "codex"
+capabilities = ["coding", "debugging", "repo-editing"]
+speed = "medium"
+cost = "medium"
+bin_path = "codex"
+timeout = 180
+```
+
+Invokes `codex exec --json --ephemeral --sandbox workspace-write -c mcp_servers.switchyard-dispatch.enabled=false --cd <root> -` with prompt on stdin. Verified in gated supervisor-`SIGKILL` restart recovery at `23155c5` (`job_id = 089e649baac74ca295d2c54e52aa5486`, `state = "succeeded"`, `exit_code = 0`, `verified = false`, `quarantined = false`, `finalized = true`, deliverable written inside the assigned worktree, idempotent replay `created = false, replayed = true`).
+
+### OpenCode (`23155c5`)
+
+```toml
+[[workers]]
+name = "opencode"
+kind = "opencode"
+capabilities = ["coding", "debugging", "repo-editing"]
+speed = "medium"
+cost = "low"
+bin_path = "opencode"
+timeout = 1800
+```
+
+Invokes `opencode run --standalone --format json [--model <model>] -- <prompt>` with `cwd` set to the worktree root. In gated restart testing, the gated wrapper survived the supervisor restart and launched the model session afterward.
