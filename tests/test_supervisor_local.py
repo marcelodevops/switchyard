@@ -250,3 +250,74 @@ def test_concurrent_launchers_on_same_state_dir_are_serialized(tmp_path: Path) -
             if sess is not None:
                 sess.stop()
         shutil.rmtree(state_dir, ignore_errors=True)
+
+
+def test_helper_and_direct_server_run_coordinate_lock_across_config_write(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Direct ``server run`` cannot claim state_dir between helper lock check and config write."""
+    from switchyard.supervisor import local as local_mod
+
+    state_dir = _make_state_dir()
+    ws_a = _make_git_ws(tmp_path / "repo_a")
+    ws_b = _make_git_ws(tmp_path / "repo_b")
+    try:
+        cfg_a, _ = write_local_configs(state_dir, {"repo_a": ws_a}, heartbeat_interval=0.05)
+
+        entered = threading.Event()
+        proceed = threading.Event()
+        real_write = local_mod.write_local_configs
+
+        def _paused_write(*args, **kwargs):
+            entered.set()
+            assert proceed.wait(timeout=10.0)
+            return real_write(*args, **kwargs)
+
+        monkeypatch.setattr(local_mod, "write_local_configs", _paused_write)
+
+        helper_result: list[tuple[LocalSupervisorSession | None, BaseException | None]] = []
+
+        def _run_helper() -> None:
+            sess = LocalSupervisorSession({"repo_b": ws_b}, state_dir=state_dir, heartbeat_interval=0.05)
+            try:
+                sess.start()
+                helper_result.append((sess, None))
+            except BaseException as exc:
+                sess.stop()
+                helper_result.append((None, exc))
+
+        t = threading.Thread(target=_run_helper)
+        t.start()
+        try:
+            assert entered.wait(timeout=5.0)
+            # Helper holds supervisor.lock; a direct `server run` must fail closed.
+            direct_proc = subprocess.Popen(
+                [sys.executable, "-m", "switchyard.supervisor.server", "run", "--config", str(cfg_a)],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            _, direct_err = direct_proc.communicate(timeout=5.0)
+            assert direct_proc.returncode != 0
+            assert "another supervisor owns this state directory" in direct_err
+
+            proceed.set()
+            t.join(timeout=10.0)
+            assert len(helper_result) == 1
+            sess, err = helper_result[0]
+            assert err is None
+            assert sess is not None
+            assert sess.client is not None
+            assert sess.client.ping()["journal_healthy"] is True
+            expected_sup_toml = (state_dir / "supervisor.toml").read_bytes()
+            expected_workers_toml = (state_dir / "workers.toml").read_bytes()
+            assert str(ws_b) in expected_sup_toml.decode("utf-8")
+            assert (state_dir / "supervisor.toml").read_bytes() == expected_sup_toml
+            assert (state_dir / "workers.toml").read_bytes() == expected_workers_toml
+            sess.stop()
+        finally:
+            proceed.set()
+            t.join(timeout=5.0)
+    finally:
+        shutil.rmtree(state_dir, ignore_errors=True)
