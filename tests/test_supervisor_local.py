@@ -321,3 +321,56 @@ def test_helper_and_direct_server_run_coordinate_lock_across_config_write(
             t.join(timeout=5.0)
     finally:
         shutil.rmtree(state_dir, ignore_errors=True)
+
+
+def test_inherited_unowned_lock_fd_is_rejected_before_touching_socket(tmp_path: Path) -> None:
+    """A second startup given a separately opened supervisor.lock fd must fail flock()."""
+    state_dir = _make_state_dir()
+    ws = _make_git_ws(tmp_path / "repo")
+    try:
+        with LocalSupervisorSession(
+            {"repo": ws},
+            state_dir=state_dir,
+            heartbeat_interval=0.05,
+        ) as session_a:
+            assert session_a.client is not None
+            ping_before = session_a.client.ping()
+            sock_stat_before = os.lstat(session_a.socket_path)
+
+            sep_fd = os.open(state_dir / "supervisor.lock", os.O_RDWR)
+            os.set_inheritable(sep_fd, True)
+            try:
+                env = os.environ.copy()
+                env["SWITCHYARD_SUPERVISOR_LOCK_FD"] = str(sep_fd)
+                proc2 = subprocess.Popen(
+                    [
+                        sys.executable,
+                        "-m",
+                        "switchyard.supervisor.server",
+                        "run",
+                        "--config",
+                        str(session_a.config_path),
+                    ],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    env=env,
+                    pass_fds=(sep_fd,),
+                )
+            finally:
+                os.close(sep_fd)
+
+            _, err2 = proc2.communicate(timeout=5.0)
+            assert proc2.returncode != 0
+            assert "another supervisor owns this state directory" in err2
+
+            sock_stat_after = os.lstat(session_a.socket_path)
+            assert (sock_stat_after.st_dev, sock_stat_after.st_ino) == (
+                sock_stat_before.st_dev,
+                sock_stat_before.st_ino,
+            )
+            ping_after = session_a.client.ping()
+            assert ping_after["supervisor_pid"] == ping_before["supervisor_pid"]
+            assert ping_after["supervisor_generation"] == ping_before["supervisor_generation"]
+    finally:
+        shutil.rmtree(state_dir, ignore_errors=True)
