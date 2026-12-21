@@ -54,40 +54,31 @@ def _prepare_private_state_dir(state_dir: Path) -> Path:
 
 
 @contextmanager
-def _exclusive_launcher_lock(state_dir: Path) -> Iterator[None]:
-    """Serialize concurrent launchers and reject occupied state directories before config writes."""
+def _acquire_supervisor_lock(state_dir: Path) -> Iterator[int]:
+    """Hold ``supervisor.lock`` exclusively across config writes and handoff to child."""
     resolved = _prepare_private_state_dir(state_dir)
-    launcher_lock = resolved / "launcher.lock"
-    if os.path.islink(launcher_lock):
-        raise ValueError("launcher lock must not be a symlink")
-    fd = os.open(launcher_lock, os.O_CREAT | os.O_RDWR, 0o600)
+    sup_lock = resolved / "supervisor.lock"
+    if os.path.islink(sup_lock):
+        raise ValueError("supervisor state lock must not be a symlink")
+    fd = os.open(sup_lock, os.O_CREAT | os.O_RDWR, 0o600)
+    closed = False
     try:
         if os.fstat(fd).st_mode & 0o077:
-            raise ValueError("launcher lock must be private (chmod 600)")
+            raise ValueError("supervisor state lock must be private (chmod 600)")
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as exc:
             raise RuntimeError(
-                f"another launcher is already starting a supervisor in {resolved}"
+                f"state directory is already occupied by a running supervisor or launcher: {resolved}"
             ) from exc
-
-        sup_lock = resolved / "supervisor.lock"
-        if os.path.islink(sup_lock):
-            raise ValueError("supervisor state lock must not be a symlink")
-        if sup_lock.exists():
-            sup_fd = os.open(sup_lock, os.O_RDONLY)
-            try:
-                try:
-                    fcntl.flock(sup_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                except BlockingIOError as exc:
-                    raise RuntimeError(
-                        f"state directory is already occupied by a running supervisor: {resolved}"
-                    ) from exc
-            finally:
-                os.close(sup_fd)
-        yield
+        os.set_inheritable(fd, True)
+        yield fd
     finally:
-        os.close(fd)
+        if not closed:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
 
 
 def write_local_configs(
@@ -175,25 +166,16 @@ def wait_for_supervisor_ready(
     raise RuntimeError(f"supervisor pid {proc.pid} did not become ready within {timeout}s")
 
 
-def _stop_owned_child(proc: subprocess.Popen, client: SupervisorClient | None) -> None:
-    """Stop only the supervisor child process started by this invocation."""
+def _stop_owned_child(proc: subprocess.Popen) -> None:
+    """Signal only the supervisor child process started by this invocation."""
     if proc.poll() is not None:
         return
-    if client is not None:
-        try:
-            ping = client.ping()
-            if ping.get("supervisor_pid") == proc.pid:
-                client.stop(timeout=2.0)
-                proc.wait(timeout=5)
-        except Exception:
-            pass
-    if proc.poll() is None:
-        proc.terminate()
-        try:
-            proc.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.wait(timeout=5)
+    proc.terminate()
+    try:
+        proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait(timeout=5)
 
 
 def _launch_local_supervisor(
@@ -208,7 +190,7 @@ def _launch_local_supervisor(
     python_executable: str = sys.executable,
     detached: bool = False,
 ) -> tuple[Path, Path, Path, subprocess.Popen, SupervisorClient]:
-    with _exclusive_launcher_lock(state_dir):
+    with _acquire_supervisor_lock(state_dir) as lock_fd:
         cfg_path, workers_path = write_local_configs(
             state_dir,
             workspaces,
@@ -220,6 +202,8 @@ def _launch_local_supervisor(
         cfg = load_config(cfg_path)
         stdout_path = state_dir / "supervisor.stdout.log"
         stderr_path = state_dir / "supervisor.stderr.log"
+        env = os.environ.copy()
+        env["SWITCHYARD_SUPERVISOR_LOCK_FD"] = str(lock_fd)
         log_out = stdout_path.open("a", encoding="utf-8")
         log_err = stderr_path.open("a", encoding="utf-8")
         try:
@@ -235,6 +219,8 @@ def _launch_local_supervisor(
                 stdout=log_out,
                 stderr=log_err,
                 stdin=subprocess.DEVNULL,
+                env=env,
+                pass_fds=(lock_fd,),
                 start_new_session=detached,
             )
         finally:
@@ -249,7 +235,7 @@ def _launch_local_supervisor(
                 stderr_path=stderr_path,
             )
         except BaseException:
-            _stop_owned_child(proc, None)
+            _stop_owned_child(proc)
             raise
         return cfg_path, workers_path, cfg.socket_path, proc, client
 
@@ -314,7 +300,7 @@ class LocalSupervisorSession:
 
     def stop(self) -> None:
         if self.proc is not None:
-            _stop_owned_child(self.proc, self.client)
+            _stop_owned_child(self.proc)
         self.proc = None
         self.client = None
 
