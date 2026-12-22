@@ -12,12 +12,17 @@ This guide covers the verified **local Agy dispatch** setup using Switchyard's p
 
 ## Quickstart (Reusable Supervisor Lifecycle)
 
-Instead of generating `workers.toml`, `supervisor.toml`, and readiness polling loops for each task, use `switchyard.supervisor.local` (defaults to `guardian_enabled = true` and a local `agy` worker):
+Instead of generating `workers.toml`, `supervisor.toml`, and readiness polling loops for each task, use `switchyard.supervisor.local` (defaults to `guardian_enabled = true` and a generated `workers.toml` that includes **Agy only**):
 
 ```bash
-# Start in the background, generate configs, wait for ping() readiness, and print MCP details:
+# Start in the background with the default Agy-only workers.toml, wait for ping(), and print MCP details:
 python -m switchyard.supervisor.local up \
   --workspace my-repo=/abs/path/to/git/worktree
+
+# Or pass --workers-config to use the documented Codex or OpenCode configurations:
+python -m switchyard.supervisor.local up \
+  --workspace my-repo=/abs/path/to/git/worktree \
+  --workers-config /abs/path/to/workers.toml
 
 # Check status or stop cleanly by state_dir:
 python -m switchyard.supervisor.local status --state-dir /tmp/sy-sup-xxxxxx
@@ -26,7 +31,8 @@ python -m switchyard.supervisor.local stop --state-dir /tmp/sy-sup-xxxxxx
 # Or run a one-shot client/driver with SWITCHYARD_SUPERVISOR_SOCKET and
 # SWITCHYARD_SUPERVISOR_STATE_DIR exported automatically, then stop on exit:
 python -m switchyard.supervisor.local run \
-  --workspace my-repo=/abs/path/to/git/worktree -- \
+  --workspace my-repo=/abs/path/to/git/worktree \
+  --workers-config /abs/path/to/workers.toml -- \
   python your_mcp_driver.py
 ```
 
@@ -165,16 +171,16 @@ switchyard-reconcile --state-db /abs/path/to/state_dir/dispatch.sqlite3 reconcil
 
 ## 6. Verified Worker Configurations & Smoke Tests
 
-### Agy (`a5a5373` / `f922b07`)
+### Agy ([`a5a5373`](https://github.com/marcelodevops/switchyard/commit/a5a5373) / [`f922b07`](https://github.com/marcelodevops/switchyard/commit/f922b07))
 
-Verified on `origin/main` at commit `a5a5373` (macOS, disposable Git worktree, isolated `0700` state directory, `guardian_enabled = true`, `switchyard.supervisor_mcp`):
+Verified on `origin/main` at commit [`a5a5373`](https://github.com/marcelodevops/switchyard/commit/a5a5373) (macOS, disposable Git worktree, isolated `0700` state directory, `guardian_enabled = true`, `switchyard.supervisor_mcp`):
 
 - `dispatch_health` → `connected: true`
 - `dispatch_submit` + `dispatch_wait` (`worker = "agy"`) → `job_id = 96ec7189f5924eb28a7cea2845f7adec`, `state = "succeeded"`, `exit_code = 0`, `verified = false`, `quarantined = false`, `finalized = true`, `execution_confirmed = true`, deliverable created inside the disposable worktree
 - Resubmit with original `idempotency_key` → `job_id = 96ec7189f5924eb28a7cea2845f7adec`, `created = false`, `replayed = true`, `forgotten = false`
 - `dispatch_acknowledge` → `acknowledged = true`, `forgotten = true`
 
-### Codex (`23155c5`)
+### Codex ([`23155c5`](https://github.com/marcelodevops/switchyard/commit/23155c5))
 
 ```toml
 [[workers]]
@@ -187,9 +193,9 @@ bin_path = "codex"
 timeout = 180
 ```
 
-Invokes `codex exec --json --ephemeral --sandbox workspace-write -c mcp_servers.switchyard-dispatch.enabled=false --cd <root> -` with prompt on stdin. Verified in gated supervisor-`SIGKILL` restart recovery at `23155c5` (`job_id = 089e649baac74ca295d2c54e52aa5486`, `state = "succeeded"`, `exit_code = 0`, `verified = false`, `quarantined = false`, `finalized = true`, deliverable written inside the assigned worktree, idempotent replay `created = false, replayed = true`).
+Invokes `codex exec --json --ephemeral --sandbox workspace-write -c mcp_servers.switchyard-dispatch.enabled=false --cd <root> -` with prompt on stdin. Verified in gated supervisor-`SIGKILL` restart recovery at [`23155c5`](https://github.com/marcelodevops/switchyard/commit/23155c5) (`job_id = 089e649baac74ca295d2c54e52aa5486`, `state = "succeeded"`, `exit_code = 0`, `verified = false`, `quarantined = false`, `finalized = true`, deliverable written inside the assigned worktree, idempotent replay `created = false, replayed = true`).
 
-### OpenCode (`23155c5`)
+### OpenCode ([`23155c5`](https://github.com/marcelodevops/switchyard/commit/23155c5))
 
 ```toml
 [[workers]]
@@ -199,7 +205,8 @@ capabilities = ["coding", "debugging", "repo-editing"]
 speed = "medium"
 cost = "low"
 bin_path = "opencode"
+model = "nvidia/qwen/qwen4-35b-a3b"
 timeout = 1800
 ```
 
-Invokes `opencode run --standalone --format json [--model <model>] -- <prompt>` with `cwd` set to the worktree root. In gated restart testing, the gated wrapper survived the supervisor restart and launched the model session afterward.
+Invokes `opencode run --standalone --format json --model nvidia/qwen/qwen4-35b-a3b -- <prompt>` with `cwd` set to the worktree root. In gated restart testing, the gated wrapper survived the supervisor restart and launched the OpenCode model session afterward. A crash during an active OpenCode model session remains untested.
