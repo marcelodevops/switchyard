@@ -4,7 +4,6 @@ import argparse
 import asyncio
 import sys
 from pathlib import Path
-from typing import List, Optional
 
 from switchyard.config import build_registry_from_config
 from switchyard.graph import Switchyard
@@ -172,7 +171,7 @@ def create_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def main(argv: Optional[List[str]] = None) -> int:
+def main(argv: list[str] | None = None) -> int:
     """Main CLI entrypoint."""
     parser = create_parser()
     args = parser.parse_args(argv)
