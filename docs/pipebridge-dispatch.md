@@ -76,7 +76,9 @@ session before expecting dispatch. This PR does not edit global configuration.
 
 Only startup-approved aliases can select a directory. Symlink aliases resolve
 to the same busy key. Simultaneous requests to that worktree are rejected.
-Other terminals, servers using a different database, and other worktrees are not locked.
+Both dispatch backends share durable workspace ownership even when using different
+databases; other terminals do not participate in these locks, and independent
+worktrees can run concurrently.
 The server exposes at most 128 unforgotten jobs and 64 KiB of each completed output,
 marking truncation explicitly. Prompts are limited to 32 KiB UTF-8.
 
@@ -141,8 +143,24 @@ reconstructed.
 
 An unknown ID still does not establish that no work occurred. Worker-reported
 failure is not proof of absence of side effects. Cross-database workspace
-ownership, descendant supervision, and durable task idempotency are not yet
-implemented.
+ownership is implemented through the shared `WorkspaceLockStore` under
+`<git_dir>/switchyard/`, including exclusion between legacy dispatch and the
+production supervisor and durable quarantine across crashes. The production
+supervisor monitors worker process groups and retains quarantine for surviving
+descendants; optional guardian supervision provides durable execution evidence.
+Legacy dispatch also checks process-group termination and retains quarantine
+when termination is unverified. Process-group checks cannot detect descendants
+that escape into a new session or process group (`setsid()` / `setpgid()`);
+operators must independently verify their termination before reconciliation.
+See [mixed-backend migration](mixed-backend-migration.md) for ownership,
+termination limits, and safe migration.
+
+Durable task idempotency is implemented in `JobStore`, supervisor `submit`, and
+stateless supervisor-backed MCP `dispatch_submit` via optional `idempotency_key`.
+Matching retries return the same `job_id` with `created=false, replayed=true`;
+conflicting requests fail. Keys survive restart and result acknowledgement.
+See [durable dispatch idempotency](idempotency.md) for semantics, tests, and
+remaining limitations.
 
 ## Validation boundary
 
