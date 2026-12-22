@@ -18,7 +18,12 @@ from switchyard.supervisor import (
     load_config,
     write_local_configs,
 )
-from switchyard.supervisor.local import main as local_main, parse_workspace_arg
+from switchyard.supervisor.local import (
+    load_parallel_spec,
+    main as local_main,
+    parse_workspace_arg,
+    run_parallel_tasks,
+)
 
 
 def _make_state_dir() -> Path:
@@ -319,6 +324,187 @@ def test_helper_and_direct_server_run_coordinate_lock_across_config_write(
         finally:
             proceed.set()
             t.join(timeout=5.0)
+    finally:
+        shutil.rmtree(state_dir, ignore_errors=True)
+
+
+class _FakeParallelClient:
+    def __init__(self, states_by_job: dict[str, list[str]]):
+        self.states_by_job = states_by_job
+        self.submits: list[dict] = []
+        self.polls: list[str] = []
+        self._index = {job_id: 0 for job_id in states_by_job}
+
+    def submit(self, worker, workspace, prompt, *, idempotency_key=None):
+        job_id = f"job-{len(self.submits) + 1}"
+        self.submits.append(
+            {
+                "worker": worker,
+                "workspace": workspace,
+                "prompt": prompt,
+                "idempotency_key": idempotency_key,
+                "job_id": job_id,
+            }
+        )
+        return {"job_id": job_id, "state": "queued", "created": True, "replayed": False}
+
+    def result(self, job_id):
+        self.polls.append(job_id)
+        states = self.states_by_job[job_id]
+        state = states[min(self._index[job_id], len(states) - 1)]
+        self._index[job_id] += 1
+        return {"job_id": job_id, "state": state}
+
+
+def test_run_parallel_tasks_submits_all_polls_all_and_reports_overlap() -> None:
+    client = _FakeParallelClient(
+        {
+            "job-1": ["running", "running", "succeeded"],
+            "job-2": ["running", "succeeded"],
+        }
+    )
+    tasks = [
+        {
+            "name": "a",
+            "worker": "codex",
+            "workspace": "wt-a",
+            "prompt": "task a",
+            "idempotency_key": "key-a",
+        },
+        {"name": "b", "worker": "codex", "workspace": "wt-b", "prompt": "task b"},
+    ]
+    report = run_parallel_tasks(client, tasks, poll_interval=0.005, timeout=5.0)
+    assert report["verdict"] == "PASS"
+    assert report["overlapped"] is True
+    assert report["overlapping_tasks"] == [["a", "b"]]
+    assert [record["state"] for record in report["tasks"]] == ["succeeded", "succeeded"]
+    assert [submit["idempotency_key"] for submit in client.submits] == ["key-a", None]
+    assert set(client.polls) == {"job-1", "job-2"}
+    assert any(event["event"] == "finished" for event in report["timeline"])
+
+
+def test_run_parallel_tasks_times_out_and_validates_spec(tmp_path: Path) -> None:
+    client = _FakeParallelClient({"job-1": ["running"]})
+    report = run_parallel_tasks(
+        client,
+        [{"worker": "w", "workspace": "ws", "prompt": "p"}],
+        poll_interval=0.005,
+        timeout=0.02,
+    )
+    assert report["verdict"] == "FAIL"
+    assert report["tasks"][0]["state"] == "timeout"
+    assert "timed out" in report["tasks"][0]["error"]
+
+    with pytest.raises(ValueError):
+        run_parallel_tasks(client, [])
+    with pytest.raises(ValueError):
+        run_parallel_tasks(client, [{"worker": "w", "workspace": "ws"}])
+    with pytest.raises(ValueError):
+        run_parallel_tasks(
+            client,
+            [
+                {"name": "x", "worker": "w", "workspace": "ws", "prompt": "p"},
+                {"name": "x", "worker": "w", "workspace": "ws", "prompt": "q"},
+            ],
+        )
+
+    spec_path = tmp_path / "tasks.json"
+    spec_path.write_text(
+        json.dumps({"tasks": [{"worker": "w", "workspace": "ws", "prompt": "p"}]}),
+        encoding="utf-8",
+    )
+    assert len(load_parallel_spec(spec_path)) == 1
+
+
+def test_local_cli_parallel_submits_two_workspaces_to_one_supervisor(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    state_dir = _make_state_dir()
+    ws_a = _make_git_ws(tmp_path / "repo_a")
+    ws_b = _make_git_ws(tmp_path / "repo_b")
+    worker_bin = tmp_path / "fake-agy.py"
+    worker_bin.write_text(
+        f"#!{sys.executable}\n"
+        "import json, time\n"
+        "time.sleep(0.4)\n"
+        "print(json.dumps({'response': 'ok'}), flush=True)\n",
+        encoding="utf-8",
+    )
+    os.chmod(worker_bin, 0o755)
+    workers_cfg = tmp_path / "workers.toml"
+    workers_cfg.write_text(
+        "\n".join(
+            [
+                "[[workers]]",
+                'name = "fake-agy"',
+                'kind = "agy"',
+                'capabilities = ["coding"]',
+                f"bin_path = {json.dumps(str(worker_bin))}",
+                "timeout = 30",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    spec_path = tmp_path / "tasks.json"
+    spec_path.write_text(
+        json.dumps(
+            {
+                "tasks": [
+                    {
+                        "name": "a",
+                        "worker": "fake-agy",
+                        "workspace": "repo_a",
+                        "prompt": "first",
+                        "idempotency_key": "par-a",
+                    },
+                    {
+                        "name": "b",
+                        "worker": "fake-agy",
+                        "workspace": "repo_b",
+                        "prompt": "second",
+                        "idempotency_key": "par-b",
+                    },
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    out_path = tmp_path / "parallel-report.json"
+    try:
+        rc = local_main(
+            [
+                "parallel",
+                "--state-dir",
+                str(state_dir),
+                "--workspace",
+                f"repo_a={ws_a}",
+                "--workspace",
+                f"repo_b={ws_b}",
+                "--workers-config",
+                str(workers_cfg),
+                "--no-guardian",
+                "--heartbeat-interval",
+                "0.05",
+                "--poll-interval",
+                "0.05",
+                "--timeout",
+                "20",
+                "--spec",
+                str(spec_path),
+                "--output",
+                str(out_path),
+            ]
+        )
+        assert rc == 0
+        report = json.loads(capsys.readouterr().out)
+        assert report["verdict"] == "PASS"
+        assert report["overlapped"] is True
+        assert [record["state"] for record in report["tasks"]] == ["succeeded", "succeeded"]
+        assert len({record["job_id"] for record in report["tasks"]}) == 2
+        assert report["state_dir"] == str(state_dir)
+        assert json.loads(out_path.read_text(encoding="utf-8"))["verdict"] == "PASS"
     finally:
         shutil.rmtree(state_dir, ignore_errors=True)
 

@@ -203,6 +203,10 @@ python -m switchyard.supervisor.local run \
   --workspace my-repo=/abs/path/to/git/worktree \
   --workers-config /abs/path/to/workers.toml -- \
   python your_mcp_driver.py
+
+# Submit multiple tasks to one supervisor, poll until terminal, and print a JSON report
+python -m switchyard.supervisor.local parallel \
+  --state-dir /tmp/sy-sup-xxxxxx --spec tasks.json
 ```
 
 By default, `switchyard.supervisor.local` creates a private `0700` state directory,
