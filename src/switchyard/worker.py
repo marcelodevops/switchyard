@@ -2,7 +2,7 @@
 
 from abc import ABC, abstractmethod
 import os
-from typing import Any, Optional, Set
+from typing import Any
 
 from switchyard.models import Cost, Result, Speed, Task
 
@@ -37,7 +37,7 @@ class Worker(ABC):
     def __init__(
         self,
         name: str,
-        capabilities: Set[str],
+        capabilities: set[str],
         speed: Speed = Speed.MEDIUM,
         cost: Cost = Cost.MEDIUM,
         available: bool = True,
@@ -70,11 +70,11 @@ class MockWorker(Worker):
     def __init__(
         self,
         name: str,
-        capabilities: Set[str],
+        capabilities: set[str],
         speed: Speed = Speed.MEDIUM,
         cost: Cost = Cost.MEDIUM,
         available: bool = True,
-        response_template: Optional[str] = None,
+        response_template: str | None = None,
     ) -> None:
         super().__init__(name, capabilities, speed, cost, available)
         self.response_template = response_template or f"Executed by {name}: {{prompt}}"

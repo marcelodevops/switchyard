@@ -1,6 +1,5 @@
 """Deterministic, explainable routing by capability and explicit preference."""
 
-from typing import Dict, List
 from switchyard.models import RoutingDecision, Task
 from switchyard.registry import WorkerRegistry
 from switchyard.worker import Worker
@@ -24,7 +23,7 @@ class Router:
             NoEligibleWorkerError: If no available worker meets required capabilities.
         """
         # Step 1: Filter available workers that satisfy all required capabilities
-        eligible_workers: List[Worker] = []
+        eligible_workers: list[Worker] = []
         for worker in self.registry.get_available_workers():
             if task.required_capabilities.issubset(worker.capabilities):
                 eligible_workers.append(worker)
@@ -36,7 +35,7 @@ class Router:
             )
 
         # Explicit preferences contribute equally; neutral tasks score every worker zero.
-        scores: Dict[str, float] = {}
+        scores: dict[str, float] = {}
         for worker in eligible_workers:
             scores[worker.name] = (
                 (worker.speed.rank if task.prefer_speed else 0)

@@ -1,6 +1,6 @@
 """Minimal LangGraph execution flow: route -> dispatch."""
 
-from typing import Any, Dict, Optional, TypedDict
+from typing import Any, TypedDict
 from langgraph.graph import END, START, StateGraph
 
 from switchyard.models import Result, Task
@@ -11,16 +11,16 @@ from switchyard.router import Router
 class SwitchyardState(TypedDict, total=False):
     """Execution state passed through the LangGraph pipeline."""
     task: Task
-    selected_worker: Optional[str]
-    routing_reason: Optional[str]
-    result: Optional[Result]
+    selected_worker: str | None
+    routing_reason: str | None
+    result: Result | None
 
 
 def create_switchyard_graph(router: Router, registry: WorkerRegistry):
     """Compile the minimal route -> dispatch LangGraph."""
     builder = StateGraph(SwitchyardState)
 
-    def route_node(state: SwitchyardState) -> Dict[str, Any]:
+    def route_node(state: SwitchyardState) -> dict[str, Any]:
         task = state["task"]
         decision = router.route(task)
         return {
@@ -28,7 +28,7 @@ def create_switchyard_graph(router: Router, registry: WorkerRegistry):
             "routing_reason": decision.reason,
         }
 
-    async def dispatch_node(state: SwitchyardState) -> Dict[str, Any]:
+    async def dispatch_node(state: SwitchyardState) -> dict[str, Any]:
         worker_name = state.get("selected_worker")
         if not worker_name:
             raise ValueError("No worker was selected by the router.")
@@ -56,8 +56,8 @@ class Switchyard:
 
     def __init__(
         self,
-        registry: Optional[WorkerRegistry] = None,
-        router: Optional[Router] = None,
+        registry: WorkerRegistry | None = None,
+        router: Router | None = None,
     ) -> None:
         self.registry = registry or WorkerRegistry()
         self.router = router or Router(self.registry)
