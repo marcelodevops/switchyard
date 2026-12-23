@@ -544,6 +544,54 @@ def test_run_parallel_tasks_does_not_report_overlap_from_separate_result_calls()
     assert report["overlapping_tasks"] == []
 
 
+def test_run_parallel_tasks_ignores_overlap_when_list_raises() -> None:
+    class _ListRaisesClient(_FakeParallelClient):
+        def list(self):
+            raise RuntimeError("list unavailable")
+
+    client = _ListRaisesClient(
+        {
+            "job-1": ["running", "succeeded"],
+            "job-2": ["running", "succeeded"],
+        }
+    )
+    tasks = [
+        {"name": "a", "worker": "codex", "workspace": "wt-a", "prompt": "task a"},
+        {"name": "b", "worker": "codex", "workspace": "wt-b", "prompt": "task b"},
+    ]
+    report = run_parallel_tasks(client, tasks, poll_interval=0.005, timeout=5.0)
+    assert report["verdict"] == "PASS"
+    assert report["overlapped"] is False
+    assert report["overlapping_tasks"] == []
+
+
+def test_run_parallel_tasks_ignores_overlap_when_list_omits_a_job() -> None:
+    class _ListOmitsJobClient(_FakeParallelClient):
+        def list(self):
+            jobs = []
+            for job_id in list(self.states_by_job)[:1]:
+                states = self.states_by_job[job_id]
+                idx = self._index[job_id]
+                state = states[min(idx, len(states) - 1)]
+                jobs.append({"job_id": job_id, "state": state})
+            return {"jobs": jobs}
+
+    client = _ListOmitsJobClient(
+        {
+            "job-1": ["running", "succeeded"],
+            "job-2": ["running", "succeeded"],
+        }
+    )
+    tasks = [
+        {"name": "a", "worker": "codex", "workspace": "wt-a", "prompt": "task a"},
+        {"name": "b", "worker": "codex", "workspace": "wt-b", "prompt": "task b"},
+    ]
+    report = run_parallel_tasks(client, tasks, poll_interval=0.005, timeout=5.0)
+    assert report["verdict"] == "PASS"
+    assert report["overlapped"] is False
+    assert report["overlapping_tasks"] == []
+
+
 def test_local_cli_parallel_submits_two_workspaces_to_one_supervisor(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],

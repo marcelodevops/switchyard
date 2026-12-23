@@ -470,18 +470,19 @@ def run_parallel_tasks(
         # One supervisor job-list response establishes the observed state of all
         # jobs for this poll; per-job result calls are used only for output.
         listed_states: dict[str, Any] = {}
+        list_ok = False
         try:
             listing = client.list()
         except Exception:
             listing = None
         if isinstance(listing, dict):
+            list_ok = True
             for job in listing.get("jobs", []):
                 if isinstance(job, dict) and isinstance(job.get("job_id"), str):
                     listed_states[job["job_id"]] = job.get("state")
         states: dict[str, Any] = {}
         for name, record in list(pending.items()):
             now = time.monotonic()
-            observed_state = listed_states.get(record["job_id"])
             try:
                 result = client.result(record["job_id"])
             except Exception as exc:
@@ -492,16 +493,16 @@ def run_parallel_tasks(
                 record["error"] = f"{type(exc).__name__}: {exc}"
                 pending.pop(name)
                 emit("poll_failed", task=name, error=record["error"])
-                states[name] = observed_state if observed_state is not None else record["state"]
+                if list_ok and record["job_id"] in listed_states:
+                    states[name] = listed_states[record["job_id"]]
                 continue
             record["result"] = result
             record["state"] = result.get("state")
             record["last_observed_state"] = record["state"]
             record["last_state"] = record["state"]
             record["observed_state"] = record["state"]
-            states[name] = (
-                observed_state if observed_state is not None else record["state"]
-            )
+            if list_ok and record["job_id"] in listed_states:
+                states[name] = listed_states[record["job_id"]]
             window = running_windows.get(name)
             if record["state"] == "running":
                 if window is None:
