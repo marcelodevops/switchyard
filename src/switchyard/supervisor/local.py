@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 from contextlib import contextmanager
 from dataclasses import dataclass
+from datetime import datetime, timezone
 import fcntl
 import json
 import os
@@ -17,7 +18,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from typing import Iterator, Mapping, Sequence
+from typing import Any, Callable, Iterator, Mapping, Sequence
 
 from .client import SupervisorClient
 from .server import load_config
@@ -312,6 +313,269 @@ class LocalSupervisorSession:
         self.stop()
 
 
+_TERMINAL_JOB_STATES = frozenset({"succeeded", "failed", "orphaned", "reconciled"})
+
+
+def _utc_timestamp() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def load_parallel_spec(path: Path) -> list[Mapping[str, Any]]:
+    """Load task definitions from a JSON list or an object with a ``tasks`` list."""
+    try:
+        payload = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ValueError(f"unable to read parallel task spec {path}: {exc}") from exc
+    if isinstance(payload, dict):
+        payload = payload.get("tasks")
+    if not isinstance(payload, list):
+        raise ValueError('parallel task spec must be a JSON list or an object with a "tasks" list')
+    return payload
+
+
+def _normalize_parallel_tasks(tasks: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    if not tasks:
+        raise ValueError("parallel dispatch requires at least one task")
+    normalized: list[dict[str, Any]] = []
+    seen_names: set[str] = set()
+    for index, task in enumerate(tasks):
+        if not isinstance(task, Mapping):
+            raise ValueError(f"task {index} must be an object")
+        name = task.get("name", f"task-{index + 1}")
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError(f"task {index} name must be a non-empty string")
+        if name in seen_names:
+            raise ValueError(f"duplicate task name {name!r}")
+        seen_names.add(name)
+        fields: dict[str, Any] = {"name": name}
+        for key in ("worker", "workspace", "prompt"):
+            value = task.get(key)
+            if not isinstance(value, str) or not value.strip():
+                raise ValueError(f"task {name!r} requires a non-empty string {key!r}")
+            fields[key] = value
+        idempotency_key = task.get("idempotency_key")
+        if idempotency_key is not None and (
+            not isinstance(idempotency_key, str) or not idempotency_key.strip()
+        ):
+            raise ValueError(
+                f"task {name!r} idempotency_key must be a non-empty string when provided"
+            )
+        fields["idempotency_key"] = idempotency_key
+        normalized.append(fields)
+    return normalized
+
+
+def run_parallel_tasks(
+    client: SupervisorClient,
+    tasks: Sequence[Mapping[str, Any]],
+    *,
+    poll_interval: float = 0.25,
+    timeout: float = 1800.0,
+    on_event: Callable[[dict[str, Any]], None] | None = None,
+) -> dict[str, Any]:
+    """Submit all tasks to one supervisor, poll until terminal, and summarize overlap/results."""
+    if poll_interval <= 0:
+        raise ValueError("poll_interval must be positive")
+    if timeout <= 0:
+        raise ValueError("timeout must be positive")
+    specs = _normalize_parallel_tasks(tasks)
+    started_at = _utc_timestamp()
+    started = time.monotonic()
+    timeline: list[dict[str, Any]] = []
+    snapshots: list[dict[str, Any]] = []
+
+    def emit(event: str, **fields: Any) -> None:
+        entry = {"at": _utc_timestamp(), "event": event, **fields}
+        timeline.append(entry)
+        if on_event is not None:
+            on_event(entry)
+
+    records: list[dict[str, Any]] = [
+        {
+            "name": spec["name"],
+            "worker": spec["worker"],
+            "workspace": spec["workspace"],
+            "idempotency_key": spec["idempotency_key"],
+            "job_id": None,
+            "submit": None,
+            "state": None,
+            "last_observed_state": None,
+            "last_state": None,
+            "observed_state": None,
+            "result": None,
+            "error": None,
+            "timed_out": False,
+            "timeout": False,
+            "poll_timed_out": False,
+            "poll_timeout": False,
+        }
+        for spec in specs
+    ]
+
+    for record, spec in zip(records, specs):
+        emit(
+            "submit_start",
+            task=record["name"],
+            worker=record["worker"],
+            workspace=record["workspace"],
+        )
+        try:
+            submitted = client.submit(
+                spec["worker"],
+                spec["workspace"],
+                spec["prompt"],
+                idempotency_key=spec["idempotency_key"],
+            )
+        except Exception as exc:
+            record["state"] = "submit_failed"
+            record["last_observed_state"] = "submit_failed"
+            record["last_state"] = "submit_failed"
+            record["observed_state"] = "submit_failed"
+            record["error"] = f"{type(exc).__name__}: {exc}"
+            emit("submit_failed", task=record["name"], error=record["error"])
+            continue
+        record["submit"] = submitted
+        record["job_id"] = submitted.get("job_id")
+        record["state"] = submitted.get("state")
+        record["last_observed_state"] = record["state"]
+        record["last_state"] = record["state"]
+        record["observed_state"] = record["state"]
+        if not isinstance(record["job_id"], str) or not record["job_id"]:
+            record["state"] = "submit_failed"
+            record["last_observed_state"] = "submit_failed"
+            record["last_state"] = "submit_failed"
+            record["observed_state"] = "submit_failed"
+            record["error"] = f"submit response did not include a job_id: {submitted!r}"
+            emit("submit_failed", task=record["name"], error=record["error"])
+            continue
+        emit(
+            "submit_returned",
+            task=record["name"],
+            job_id=record["job_id"],
+            state=record["state"],
+            created=submitted.get("created"),
+            replayed=submitted.get("replayed"),
+        )
+
+    pending = {record["name"]: record for record in records if record["job_id"] is not None}
+    running_windows: dict[str, dict[str, Any]] = {}
+    previous_states: dict[str, Any] | None = None
+    co_running_pairs: set[tuple[str, str]] = set()
+    job_id_by_name = {record["name"]: record["job_id"] for record in records}
+    deadline = time.monotonic() + timeout
+
+    while pending:
+        if time.monotonic() >= deadline:
+            break
+        # One supervisor job-list response establishes the observed state of all
+        # jobs for this poll; per-job result calls are used only for output.
+        listed_states: dict[str, Any] = {}
+        list_ok = False
+        try:
+            listing = client.list()
+        except Exception:
+            listing = None
+        if isinstance(listing, dict):
+            list_ok = True
+            for job in listing.get("jobs", []):
+                if isinstance(job, dict) and isinstance(job.get("job_id"), str):
+                    listed_states[job["job_id"]] = job.get("state")
+        states: dict[str, Any] = {}
+        for name, record in list(pending.items()):
+            now = time.monotonic()
+            try:
+                result = client.result(record["job_id"])
+            except Exception as exc:
+                record["state"] = "poll_failed"
+                record["last_observed_state"] = "poll_failed"
+                record["last_state"] = "poll_failed"
+                record["observed_state"] = "poll_failed"
+                record["error"] = f"{type(exc).__name__}: {exc}"
+                pending.pop(name)
+                emit("poll_failed", task=name, error=record["error"])
+                if list_ok and record["job_id"] in listed_states:
+                    states[name] = listed_states[record["job_id"]]
+                continue
+            record["result"] = result
+            record["state"] = result.get("state")
+            record["last_observed_state"] = record["state"]
+            record["last_state"] = record["state"]
+            record["observed_state"] = record["state"]
+            if list_ok and record["job_id"] in listed_states:
+                states[name] = listed_states[record["job_id"]]
+            window = running_windows.get(name)
+            if record["state"] == "running":
+                if window is None:
+                    window = {
+                        "first_running_at": _utc_timestamp(),
+                        "last_running_at": None,
+                        "_start": now,
+                        "_last_running": now,
+                    }
+                    running_windows[name] = window
+                window["last_running_at"] = _utc_timestamp()
+                window["_last_running"] = now
+            elif record["state"] in _TERMINAL_JOB_STATES:
+                pending.pop(name)
+                emit("terminal", task=name, job_id=record["job_id"], state=record["state"])
+        if states and states != previous_states:
+            snapshots.append({"at": _utc_timestamp(), "states": states})
+            running_names = [name for name, st in states.items() if st == "running"]
+            for i, name_a in enumerate(running_names):
+                for name_b in running_names[i + 1 :]:
+                    # Overlap counts only when a single supervisor snapshot shows
+                    # two distinct job IDs running together.
+                    job_a = job_id_by_name.get(name_a)
+                    job_b = job_id_by_name.get(name_b)
+                    if job_a is not None and job_a == job_b:
+                        continue
+                    co_running_pairs.add(tuple(sorted((name_a, name_b))))
+            emit("states", states=states)
+            previous_states = dict(states)
+        if pending:
+            time.sleep(min(poll_interval, max(0.0, deadline - time.monotonic())))
+
+    finished = time.monotonic()
+    for name in list(pending):
+        record = pending.pop(name)
+        record["timed_out"] = True
+        record["timeout"] = True
+        record["poll_timed_out"] = True
+        record["poll_timeout"] = True
+        record["error"] = f"timed out after {timeout}s"
+        # Keep the last observed supervisor state separate from the timeout flag.
+        emit("timeout", task=name, job_id=record["job_id"])
+
+    overlapping_tasks: list[list[str]] = [
+        [name_a, name_b] for (name_a, name_b) in sorted(co_running_pairs)
+    ]
+
+    verdict = (
+        "PASS"
+        if all(record["state"] == "succeeded" and not record["error"] for record in records)
+        else "FAIL"
+    )
+    emit("finished", verdict=verdict)
+    return {
+        "verdict": verdict,
+        "started_at": started_at,
+        "finished_at": _utc_timestamp(),
+        "duration_seconds": round(time.monotonic() - started, 3),
+        "overlapped": bool(overlapping_tasks),
+        "overlapping_tasks": overlapping_tasks,
+        "tasks": records,
+        "running_windows": {
+            name: {
+                "first_running_at": window["first_running_at"],
+                "last_running_at": window["last_running_at"],
+            }
+            for name, window in running_windows.items()
+        },
+        "snapshots": snapshots,
+        "timeline": timeline,
+    }
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="switchyard-local-supervisor",
@@ -348,6 +612,40 @@ def _build_parser() -> argparse.ArgumentParser:
 
     stop_p = sub.add_parser("stop", help="Stop running supervisor cleanly by state_dir")
     stop_p.add_argument("--state-dir", type=Path, required=True)
+
+    parallel_p = sub.add_parser(
+        "parallel",
+        help="Submit multiple tasks to one supervisor, poll until terminal, and print a JSON report",
+    )
+    parallel_p.add_argument(
+        "--spec",
+        type=Path,
+        required=True,
+        help='JSON task list or {"tasks": [...]} with worker, workspace, prompt, and optional name/idempotency_key',
+    )
+    parallel_p.add_argument(
+        "--state-dir",
+        type=Path,
+        default=None,
+        help="Running supervisor state_dir, or state_dir for a supervisor started from --workspace",
+    )
+    parallel_p.add_argument(
+        "--workspace",
+        action="append",
+        default=[],
+        help="Workspace mapping alias=/path; starts a supervisor for this run when provided (repeatable)",
+    )
+    parallel_p.add_argument("--workers-config", type=Path, default=None, help="Optional existing workers.toml")
+    parallel_p.add_argument(
+        "--no-guardian",
+        action="store_true",
+        help="Disable guardian_enabled for a supervisor started from --workspace",
+    )
+    parallel_p.add_argument("--heartbeat-interval", type=float, default=0.25)
+    parallel_p.add_argument("--ready-timeout", type=float, default=10.0)
+    parallel_p.add_argument("--poll-interval", type=float, default=0.25)
+    parallel_p.add_argument("--timeout", type=float, default=1800.0, help="Overall wait timeout in seconds")
+    parallel_p.add_argument("--output", type=Path, default=None, help="Also write the JSON report to this path")
 
     return parser
 
@@ -427,6 +725,45 @@ def main(argv: Sequence[str] | None = None) -> int:
         client = SupervisorClient(cfg.socket_path, state_dir)
         print(json.dumps(client.stop(timeout=5.0), indent=2))
         return 0
+
+    if args.command == "parallel":
+        if args.state_dir is None and not args.workspace:
+            raise SystemExit("parallel requires --state-dir or at least one --workspace")
+        tasks = load_parallel_spec(args.spec)
+        if args.workspace:
+            workspaces = dict(parse_workspace_arg(item) for item in args.workspace)
+            with LocalSupervisorSession(
+                workspaces,
+                state_dir=args.state_dir,
+                workers_config=args.workers_config,
+                guardian_enabled=not args.no_guardian,
+                heartbeat_interval=args.heartbeat_interval,
+                ready_timeout=args.ready_timeout,
+            ) as session:
+                assert session.client is not None
+                report = run_parallel_tasks(
+                    session.client,
+                    tasks,
+                    poll_interval=args.poll_interval,
+                    timeout=args.timeout,
+                )
+                report["state_dir"] = str(session.state_dir)
+        else:
+            state_dir = args.state_dir.expanduser().resolve()
+            cfg = load_config(state_dir / "supervisor.toml")
+            client = SupervisorClient(cfg.socket_path, state_dir)
+            report = run_parallel_tasks(
+                client,
+                tasks,
+                poll_interval=args.poll_interval,
+                timeout=args.timeout,
+            )
+            report["state_dir"] = str(state_dir)
+        if args.output is not None:
+            output_path = args.output.expanduser()
+            output_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+        print(json.dumps(report, indent=2))
+        return 0 if report["verdict"] == "PASS" else 1
 
     return 2
 

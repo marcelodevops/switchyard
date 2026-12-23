@@ -38,6 +38,39 @@ python -m switchyard.supervisor.local run \
 
 In Python, `switchyard.supervisor.LocalSupervisorSession` provides the same config generation, readiness wait, `.client`, `.mcp_command()`, and clean teardown as a context manager. Keep target repository test environments (for example, a separate `.venv`) isolated to their own repositories.
 
+### Parallel Submit & Poll
+
+`switchyard.supervisor.local parallel` submits a list of tasks to one supervisor, polls all of them until terminal, and prints a JSON report (verdict, per-task submit/result state, observed running windows, `overlapped`, snapshots, and timeline). It talks to `SupervisorClient` directly instead of spawning an MCP process per poll.
+
+```bash
+# Submit to an already-running supervisor:
+python -m switchyard.supervisor.local parallel \
+  --state-dir /tmp/sy-sup-xxxxxx \
+  --spec tasks.json
+
+# Or start a supervisor for the listed workspaces, run the tasks, then stop it:
+python -m switchyard.supervisor.local parallel \
+  --workspace task-a=/abs/path/to/wt-a \
+  --workspace task-b=/abs/path/to/wt-b \
+  --workers-config /abs/path/to/workers.toml \
+  --spec tasks.json --output parallel-report.json
+```
+
+`tasks.json` is a JSON list or an object with a `tasks` list:
+
+```json
+{
+  "tasks": [
+    {"name": "task-a", "worker": "codex", "workspace": "task-a", "prompt": "...", "idempotency_key": "run-1-a"},
+    {"name": "task-b", "worker": "codex", "workspace": "task-b", "prompt": "...", "idempotency_key": "run-1-b"}
+  ]
+}
+```
+
+`name` and `idempotency_key` are optional. `--poll-interval` controls polling cadence, `--timeout` bounds the overall wait, and the command exits `0` only when every task ends `succeeded` (timeouts, submit errors, and non-`succeeded` terminal states exit `1` and are recorded in the report).
+
+`overlapped` measures whether two distinct jobs (different `job_id` values) were observed running at the same time. It is true only when a single supervisor job-list response includes both job IDs and shows both in the `running` state in that same response; per-job result calls are used only for status and output. If the job list is unavailable or omits a job, overlap is not inferred from separate per-job result calls. Duplicate task entries that replay the same `job_id` are treated as one execution and never count as overlap, and strictly sequential jobs (where one finishes before the other starts) do not count. Polling timeouts are reported separately from the last observed supervisor state: a timed-out task keeps its last observed `state` (for example `running`) and sets `timed_out`/`timeout`/`poll_timed_out`/`poll_timeout` to true; its `job_id` is retained for later lookup.
+
 Common flags for `up` and `run`:
 - `--state-dir PATH`: Private `0700` state directory (defaults to a new `/tmp/sy-sup-*` directory).
 - `--workspace ALIAS=PATH`: Repeatable Git checkout/worktree mapping.
