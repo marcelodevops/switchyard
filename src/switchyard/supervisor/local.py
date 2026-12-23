@@ -461,6 +461,7 @@ def run_parallel_tasks(
     running_windows: dict[str, dict[str, Any]] = {}
     previous_states: dict[str, Any] | None = None
     co_running_pairs: set[tuple[str, str]] = set()
+    job_id_by_name = {record["name"]: record["job_id"] for record in records}
     deadline = time.monotonic() + timeout
 
     while pending:
@@ -494,20 +495,25 @@ def run_parallel_tasks(
                         "first_running_at": _utc_timestamp(),
                         "last_running_at": None,
                         "_start": now,
-                        "_end": None,
+                        "_last_running": now,
                     }
                     running_windows[name] = window
                 window["last_running_at"] = _utc_timestamp()
+                window["_last_running"] = now
             elif record["state"] in _TERMINAL_JOB_STATES:
                 pending.pop(name)
-                if window is not None and window["_end"] is None:
-                    window["_end"] = now
                 emit("terminal", task=name, job_id=record["job_id"], state=record["state"])
         if states and states != previous_states:
             snapshots.append({"at": _utc_timestamp(), "states": states})
             running_names = [name for name, st in states.items() if st == "running"]
             for i, name_a in enumerate(running_names):
                 for name_b in running_names[i + 1 :]:
+                    # Overlap counts only when a single supervisor snapshot shows
+                    # two distinct job IDs running together.
+                    job_a = job_id_by_name.get(name_a)
+                    job_b = job_id_by_name.get(name_b)
+                    if job_a is not None and job_a == job_b:
+                        continue
                     co_running_pairs.add(tuple(sorted((name_a, name_b))))
             emit("states", states=states)
             previous_states = dict(states)
@@ -522,33 +528,12 @@ def run_parallel_tasks(
         record["poll_timed_out"] = True
         record["poll_timeout"] = True
         record["error"] = f"timed out after {timeout}s"
-        window = running_windows.get(name)
-        if window is not None and window["_end"] is None:
-            window["_end"] = finished
+        # Keep the last observed supervisor state separate from the timeout flag.
         emit("timeout", task=name, job_id=record["job_id"])
 
-    intervals = [
-        (
-            name,
-            window["_start"],
-            window["_end"] if window["_end"] is not None else finished,
-        )
-        for name, window in running_windows.items()
+    overlapping_tasks: list[list[str]] = [
+        [name_a, name_b] for (name_a, name_b) in sorted(co_running_pairs)
     ]
-    job_id_by_name = {record["name"]: record["job_id"] for record in records}
-    overlapping_tasks: list[list[str]] = []
-    for index, (name_a, start_a, end_a) in enumerate(intervals):
-        for name_b, start_b, end_b in intervals[index + 1 :]:
-            # Duplicate task entries that replay the same job ID are the same
-            # execution and must not be reported as concurrent work.
-            if job_id_by_name.get(name_a) is not None and job_id_by_name.get(
-                name_a
-            ) == job_id_by_name.get(name_b):
-                continue
-            interval_overlap = start_a < end_b and start_b < end_a
-            snapshot_overlap = tuple(sorted((name_a, name_b))) in co_running_pairs
-            if interval_overlap or snapshot_overlap:
-                overlapping_tasks.append([name_a, name_b])
 
     verdict = (
         "PASS"

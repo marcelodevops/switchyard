@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 
 import pytest
 
@@ -483,11 +484,15 @@ def test_local_cli_parallel_submits_two_workspaces_to_one_supervisor(
     state_dir = _make_state_dir()
     ws_a = _make_git_ws(tmp_path / "repo_a")
     ws_b = _make_git_ws(tmp_path / "repo_b")
+    gate = tmp_path / "overlap.gate"
     worker_bin = tmp_path / "fake-agy.py"
     worker_bin.write_text(
         f"#!{sys.executable}\n"
-        "import json, time\n"
-        "time.sleep(0.4)\n"
+        "import json, pathlib, time\n"
+        f"gate = pathlib.Path({str(gate)!r})\n"
+        "deadline = time.monotonic() + 10.0\n"
+        "while not gate.exists() and time.monotonic() < deadline:\n"
+        "    time.sleep(0.05)\n"
         "print(json.dumps({'response': 'ok'}), flush=True)\n",
         encoding="utf-8",
     )
@@ -532,6 +537,35 @@ def test_local_cli_parallel_submits_two_workspaces_to_one_supervisor(
         encoding="utf-8",
     )
     out_path = tmp_path / "parallel-report.json"
+
+    def _release_when_overlap() -> None:
+        from switchyard.supervisor.client import SupervisorClient
+
+        socket_path = state_dir / "supervisor.sock"
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline and not socket_path.exists():
+            time.sleep(0.05)
+        client = SupervisorClient(socket_path, state_dir)
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline:
+            try:
+                jobs = client.list().get("jobs", [])
+            except Exception:
+                time.sleep(0.05)
+                continue
+            running = [job for job in jobs if job.get("state") == "running"]
+            if len(running) >= 2:
+                time.sleep(0.2)
+                gate.write_text("go", encoding="utf-8")
+                return
+            time.sleep(0.05)
+        # Bounded cleanup: release even if overlap was never observed.
+        gate.write_text("go", encoding="utf-8")
+
+    import threading
+
+    releaser = threading.Thread(target=_release_when_overlap, daemon=True)
+    releaser.start()
     try:
         rc = local_main(
             [
@@ -566,6 +600,8 @@ def test_local_cli_parallel_submits_two_workspaces_to_one_supervisor(
         assert report["state_dir"] == str(state_dir)
         assert json.loads(out_path.read_text(encoding="utf-8"))["verdict"] == "PASS"
     finally:
+        gate.write_text("go", encoding="utf-8")
+        releaser.join(timeout=5.0)
         shutil.rmtree(state_dir, ignore_errors=True)
 
 
