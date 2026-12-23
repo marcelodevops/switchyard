@@ -69,6 +69,8 @@ python -m switchyard.supervisor.local parallel \
 
 `name` and `idempotency_key` are optional. `--poll-interval` controls polling cadence, `--timeout` bounds the overall wait, and the command exits `0` only when every task ends `succeeded` (timeouts, submit errors, and non-`succeeded` terminal states exit `1` and are recorded in the report).
 
+`overlapped` measures whether two distinct jobs (different `job_id` values) were observed running at the same time. It is true only when polling snapshots show both jobs in the `running` state in the same observation, or their observed running windows overlap. Duplicate task entries that replay the same `job_id` are treated as one execution and never count as overlap, and strictly sequential jobs (where one finishes before the other starts) do not count. Polling timeouts are reported separately from the last observed supervisor state: a timed-out task keeps its last observed `state` (for example `running`) and sets `timed_out`/`timeout`/`poll_timed_out`/`poll_timeout` to true; its `job_id` is retained for later lookup.
+
 Common flags for `up` and `run`:
 - `--state-dir PATH`: Private `0700` state directory (defaults to a new `/tmp/sy-sup-*` directory).
 - `--workspace ALIAS=PATH`: Repeatable Git checkout/worktree mapping.

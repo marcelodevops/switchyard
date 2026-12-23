@@ -392,7 +392,13 @@ def test_run_parallel_tasks_times_out_and_validates_spec(tmp_path: Path) -> None
         timeout=0.02,
     )
     assert report["verdict"] == "FAIL"
-    assert report["tasks"][0]["state"] == "timeout"
+    assert report["tasks"][0]["timed_out"] is True
+    assert report["tasks"][0]["timeout"] is True
+    assert report["tasks"][0]["poll_timed_out"] is True
+    assert report["tasks"][0]["poll_timeout"] is True
+    assert report["tasks"][0]["job_id"] == "job-1"
+    assert report["tasks"][0]["last_observed_state"] == "running"
+    assert report["tasks"][0]["state"] == "running"
     assert "timed out" in report["tasks"][0]["error"]
 
     with pytest.raises(ValueError):
@@ -414,6 +420,60 @@ def test_run_parallel_tasks_times_out_and_validates_spec(tmp_path: Path) -> None
         encoding="utf-8",
     )
     assert len(load_parallel_spec(spec_path)) == 1
+
+
+def test_run_parallel_tasks_does_not_report_overlap_for_duplicate_job_ids() -> None:
+    class _ReplayClient:
+        def __init__(self) -> None:
+            self.submits: list[dict] = []
+            self.polls: list[str] = []
+            self._states = ["running", "running", "succeeded"]
+            self._index = 0
+
+        def submit(self, worker, workspace, prompt, *, idempotency_key=None):
+            self.submits.append(
+                {
+                    "worker": worker,
+                    "workspace": workspace,
+                    "prompt": prompt,
+                    "idempotency_key": idempotency_key,
+                }
+            )
+            return {"job_id": "job-1", "state": "queued", "created": False, "replayed": True}
+
+        def result(self, job_id: str):
+            self.polls.append(job_id)
+            state = self._states[min(self._index, len(self._states) - 1)]
+            self._index += 1
+            return {"job_id": job_id, "state": state}
+
+    client = _ReplayClient()
+    tasks = [
+        {"name": "a", "worker": "codex", "workspace": "wt-a", "prompt": "task a"},
+        {"name": "b", "worker": "codex", "workspace": "wt-b", "prompt": "task b"},
+    ]
+    report = run_parallel_tasks(client, tasks, poll_interval=0.005, timeout=5.0)
+    assert report["verdict"] == "PASS"
+    assert report["overlapped"] is False
+    assert report["overlapping_tasks"] == []
+    assert len({record["job_id"] for record in report["tasks"]}) == 1
+
+
+def test_run_parallel_tasks_does_not_report_overlap_for_sequential_jobs() -> None:
+    client = _FakeParallelClient(
+        {
+            "job-1": ["running", "succeeded"],
+            "job-2": ["queued", "running", "succeeded"],
+        }
+    )
+    tasks = [
+        {"name": "a", "worker": "codex", "workspace": "wt-a", "prompt": "task a"},
+        {"name": "b", "worker": "codex", "workspace": "wt-b", "prompt": "task b"},
+    ]
+    report = run_parallel_tasks(client, tasks, poll_interval=0.005, timeout=5.0)
+    assert report["verdict"] == "PASS"
+    assert report["overlapped"] is False
+    assert report["overlapping_tasks"] == []
 
 
 def test_local_cli_parallel_submits_two_workspaces_to_one_supervisor(

@@ -399,8 +399,15 @@ def run_parallel_tasks(
             "job_id": None,
             "submit": None,
             "state": None,
+            "last_observed_state": None,
+            "last_state": None,
+            "observed_state": None,
             "result": None,
             "error": None,
+            "timed_out": False,
+            "timeout": False,
+            "poll_timed_out": False,
+            "poll_timeout": False,
         }
         for spec in specs
     ]
@@ -421,14 +428,23 @@ def run_parallel_tasks(
             )
         except Exception as exc:
             record["state"] = "submit_failed"
+            record["last_observed_state"] = "submit_failed"
+            record["last_state"] = "submit_failed"
+            record["observed_state"] = "submit_failed"
             record["error"] = f"{type(exc).__name__}: {exc}"
             emit("submit_failed", task=record["name"], error=record["error"])
             continue
         record["submit"] = submitted
         record["job_id"] = submitted.get("job_id")
         record["state"] = submitted.get("state")
+        record["last_observed_state"] = record["state"]
+        record["last_state"] = record["state"]
+        record["observed_state"] = record["state"]
         if not isinstance(record["job_id"], str) or not record["job_id"]:
             record["state"] = "submit_failed"
+            record["last_observed_state"] = "submit_failed"
+            record["last_state"] = "submit_failed"
+            record["observed_state"] = "submit_failed"
             record["error"] = f"submit response did not include a job_id: {submitted!r}"
             emit("submit_failed", task=record["name"], error=record["error"])
             continue
@@ -444,6 +460,7 @@ def run_parallel_tasks(
     pending = {record["name"]: record for record in records if record["job_id"] is not None}
     running_windows: dict[str, dict[str, Any]] = {}
     previous_states: dict[str, Any] | None = None
+    co_running_pairs: set[tuple[str, str]] = set()
     deadline = time.monotonic() + timeout
 
     while pending:
@@ -456,6 +473,9 @@ def run_parallel_tasks(
                 result = client.result(record["job_id"])
             except Exception as exc:
                 record["state"] = "poll_failed"
+                record["last_observed_state"] = "poll_failed"
+                record["last_state"] = "poll_failed"
+                record["observed_state"] = "poll_failed"
                 record["error"] = f"{type(exc).__name__}: {exc}"
                 pending.pop(name)
                 emit("poll_failed", task=name, error=record["error"])
@@ -463,6 +483,9 @@ def run_parallel_tasks(
                 continue
             record["result"] = result
             record["state"] = result.get("state")
+            record["last_observed_state"] = record["state"]
+            record["last_state"] = record["state"]
+            record["observed_state"] = record["state"]
             states[name] = record["state"]
             window = running_windows.get(name)
             if record["state"] == "running":
@@ -482,6 +505,10 @@ def run_parallel_tasks(
                 emit("terminal", task=name, job_id=record["job_id"], state=record["state"])
         if states and states != previous_states:
             snapshots.append({"at": _utc_timestamp(), "states": states})
+            running_names = [name for name, st in states.items() if st == "running"]
+            for i, name_a in enumerate(running_names):
+                for name_b in running_names[i + 1 :]:
+                    co_running_pairs.add(tuple(sorted((name_a, name_b))))
             emit("states", states=states)
             previous_states = dict(states)
         if pending:
@@ -490,7 +517,10 @@ def run_parallel_tasks(
     finished = time.monotonic()
     for name in list(pending):
         record = pending.pop(name)
-        record["state"] = "timeout"
+        record["timed_out"] = True
+        record["timeout"] = True
+        record["poll_timed_out"] = True
+        record["poll_timeout"] = True
         record["error"] = f"timed out after {timeout}s"
         window = running_windows.get(name)
         if window is not None and window["_end"] is None:
@@ -505,10 +535,19 @@ def run_parallel_tasks(
         )
         for name, window in running_windows.items()
     ]
+    job_id_by_name = {record["name"]: record["job_id"] for record in records}
     overlapping_tasks: list[list[str]] = []
     for index, (name_a, start_a, end_a) in enumerate(intervals):
         for name_b, start_b, end_b in intervals[index + 1 :]:
-            if start_a < end_b and start_b < end_a:
+            # Duplicate task entries that replay the same job ID are the same
+            # execution and must not be reported as concurrent work.
+            if job_id_by_name.get(name_a) is not None and job_id_by_name.get(
+                name_a
+            ) == job_id_by_name.get(name_b):
+                continue
+            interval_overlap = start_a < end_b and start_b < end_a
+            snapshot_overlap = tuple(sorted((name_a, name_b))) in co_running_pairs
+            if interval_overlap or snapshot_overlap:
                 overlapping_tasks.append([name_a, name_b])
 
     verdict = (
