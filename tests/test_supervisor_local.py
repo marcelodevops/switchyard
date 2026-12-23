@@ -349,6 +349,14 @@ class _FakeParallelClient:
         )
         return {"job_id": job_id, "state": "queued", "created": True, "replayed": False}
 
+    def list(self):
+        jobs = []
+        for job_id, states in self.states_by_job.items():
+            idx = self._index[job_id]
+            state = states[min(idx, len(states) - 1)]
+            jobs.append({"job_id": job_id, "state": state})
+        return {"jobs": jobs}
+
     def result(self, job_id):
         self.polls.append(job_id)
         states = self.states_by_job[job_id]
@@ -442,6 +450,10 @@ def test_run_parallel_tasks_does_not_report_overlap_for_duplicate_job_ids() -> N
             )
             return {"job_id": "job-1", "state": "queued", "created": False, "replayed": True}
 
+        def list(self):
+            state = self._states[min(self._index, len(self._states) - 1)]
+            return {"jobs": [{"job_id": "job-1", "state": state}]}
+
         def result(self, job_id: str):
             self.polls.append(job_id)
             state = self._states[min(self._index, len(self._states) - 1)]
@@ -467,6 +479,61 @@ def test_run_parallel_tasks_does_not_report_overlap_for_sequential_jobs() -> Non
             "job-2": ["queued", "running", "succeeded"],
         }
     )
+    tasks = [
+        {"name": "a", "worker": "codex", "workspace": "wt-a", "prompt": "task a"},
+        {"name": "b", "worker": "codex", "workspace": "wt-b", "prompt": "task b"},
+    ]
+    report = run_parallel_tasks(client, tasks, poll_interval=0.005, timeout=5.0)
+    assert report["verdict"] == "PASS"
+    assert report["overlapped"] is False
+    assert report["overlapping_tasks"] == []
+
+
+def test_run_parallel_tasks_does_not_report_overlap_from_separate_result_calls() -> None:
+    class _SeparateRunningClient:
+        def __init__(self) -> None:
+            self.submits: list[dict] = []
+            self.polls: list[str] = []
+            self._poll = 0
+            self._result_index = {"job-1": 0, "job-2": 0}
+            self._result_states = {
+                "job-1": ["running", "succeeded"],
+                "job-2": ["queued", "running", "succeeded"],
+            }
+            self._list_states = [
+                {"job-1": "running", "job-2": "queued"},
+                {"job-1": "succeeded", "job-2": "running"},
+                {"job-1": "succeeded", "job-2": "succeeded"},
+            ]
+
+        def submit(self, worker, workspace, prompt, *, idempotency_key=None):
+            job_id = f"job-{len(self.submits) + 1}"
+            self.submits.append(
+                {
+                    "worker": worker,
+                    "workspace": workspace,
+                    "prompt": prompt,
+                    "idempotency_key": idempotency_key,
+                    "job_id": job_id,
+                }
+            )
+            return {"job_id": job_id, "state": "queued", "created": True, "replayed": False}
+
+        def list(self):
+            idx = min(self._poll, len(self._list_states) - 1)
+            states = self._list_states[idx]
+            self._poll += 1
+            return {"jobs": [{"job_id": jid, "state": st} for jid, st in states.items()]}
+
+        def result(self, job_id: str):
+            self.polls.append(job_id)
+            states = self._result_states[job_id]
+            idx = self._result_index[job_id]
+            state = states[min(idx, len(states) - 1)]
+            self._result_index[job_id] += 1
+            return {"job_id": job_id, "state": state}
+
+    client = _SeparateRunningClient()
     tasks = [
         {"name": "a", "worker": "codex", "workspace": "wt-a", "prompt": "task a"},
         {"name": "b", "worker": "codex", "workspace": "wt-b", "prompt": "task b"},
