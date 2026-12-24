@@ -696,7 +696,7 @@ class Supervisor:
                 f"output collector incomplete ({c_status or 'missing'});"
                 " outcome unknown, not replayed, workspace quarantined"
             )
-            if c_status in (None, "running"):
+            if c_status in (None, "running", "ready"):
                 return "retry"
             return "quarantined"
 
