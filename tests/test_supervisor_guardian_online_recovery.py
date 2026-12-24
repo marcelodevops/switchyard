@@ -175,14 +175,22 @@ def test_online_pending_to_terminal_recovery_without_second_restart(tmp_path: Pa
 
             deadline = time.monotonic() + 10.0
             res_done = None
+            last_cur: dict = {}
             while time.monotonic() < deadline:
-                cur = client2.result(job_id)
-                if cur["state"] == "failed" and not cur["quarantined"]:
-                    res_done = cur
+                last_cur = client2.result(job_id)
+                if last_cur["state"] == "failed" and not last_cur["quarantined"]:
+                    res_done = last_cur
                     break
                 time.sleep(0.05)
 
-            assert res_done is not None
+            last_reason = (last_cur.get("history") or [{}])[-1].get("reason")
+            collector_status = (last_cur.get("collector") or {}).get("state")
+            assert res_done is not None, (
+                f"online recovery timed out with state={last_cur.get('state')!r}, "
+                f"quarantined={last_cur.get('quarantined')!r}, "
+                f"collector_status={collector_status!r}, "
+                f"journal_reason={last_reason!r}: {last_cur}"
+            )
             assert res_done["state"] == "failed"
             assert res_done["execution_evidence"]["exit_code"] == 7
             assert res_done["verified"] is False
