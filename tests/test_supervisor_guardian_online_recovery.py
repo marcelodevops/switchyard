@@ -534,3 +534,127 @@ def test_online_recheck_survives_unconfirmed_exit_publication_window(tmp_path: P
             sup2.close()
     finally:
         shutil.rmtree(state_dir, ignore_errors=True)
+
+
+def test_online_recheck_keeps_polling_while_collector_is_ready_then_finalizes(
+    tmp_path: Path,
+) -> None:
+    """Collector at 'ready' with resolved guardian exit keeps polling & quarantine until finalized."""
+    state_dir = _make_state_dir()
+    workspace = (tmp_path / "ws").resolve()
+    workspace.mkdir()
+    (workspace / ".git").mkdir()
+
+    worker_bin = _make_worker_script(tmp_path / "ok.py", "print('ok')")
+    workers_cfg = _write_workers_toml(tmp_path / "workers.toml", worker_bin, kind="agy")
+    cfg_path = _write_supervisor_toml(
+        state_dir,
+        workspace,
+        workers_cfg,
+        guardian_enabled=True,
+        guardian_recovery_timeout=60.0,
+    )
+
+    exited_guardian = subprocess.Popen([sys.executable, "-c", "pass"])
+    exited_guardian.wait(timeout=5)
+    exited_worker = subprocess.Popen([sys.executable, "-c", "pass"])
+    exited_worker.wait(timeout=5)
+    g_ident = {"pid": exited_guardian.pid, "start_token": "dead-guardian-token"}
+    w_ident = {"pid": exited_worker.pid, "start_token": "dead-worker-token"}
+
+    try:
+        sup1 = Supervisor(load_config(cfg_path))
+        job_id = "job-collector-ready"
+        prep = sup1.prepare_launch(job_id, "fake-worker", "w1", workspace, "p", exclusive=True)
+        argv = ["echo", "p"]
+        execution_evidence.write_expectation(
+            state_dir,
+            job_id=job_id,
+            launch_tag=prep["launch_tag"],
+            launch_generation=prep["launch_generation"],
+            worker_argv=argv,
+        )
+        launch_payload = execution_evidence.envelope(
+            job_id=job_id,
+            launch_tag=prep["launch_tag"],
+            launch_generation=prep["launch_generation"],
+            kind=execution_evidence.LAUNCH,
+        )
+        launch_payload["worker_argv_sha256"] = execution_evidence.argv_digest(argv)
+        launch_payload["guardian"] = g_ident
+        launch_payload["worker_log"] = None
+        execution_evidence.write_record(
+            execution_evidence.record_path(state_dir, job_id, execution_evidence.LAUNCH),
+            launch_payload,
+        )
+        exec_payload = execution_evidence.envelope(
+            job_id=job_id,
+            launch_tag=prep["launch_tag"],
+            launch_generation=prep["launch_generation"],
+            kind=execution_evidence.EXEC,
+        )
+        exec_payload["guardian"] = g_ident
+        exec_payload["worker"] = w_ident
+        exec_payload["execve"] = execution_evidence.EXECVE_CONFIRMED
+        exec_payload["basis"] = "child_normal_exit"
+        execution_evidence.write_record(
+            execution_evidence.record_path(state_dir, job_id, execution_evidence.EXEC),
+            exec_payload,
+        )
+        exit_payload = execution_evidence.envelope(
+            job_id=job_id,
+            launch_tag=prep["launch_tag"],
+            launch_generation=prep["launch_generation"],
+            kind=execution_evidence.EXIT,
+        )
+        exit_payload["guardian"] = g_ident
+        exit_payload["worker"] = w_ident
+        exit_payload["termination"] = {"outcome": "exited", "exit_code": 0}
+        execution_evidence.write_record(
+            execution_evidence.record_path(state_dir, job_id, execution_evidence.EXIT),
+            exit_payload,
+        )
+
+        # Hold collector at 'ready' with unfinalized output.
+        sup1.output_store.append(job_id, b"collector-ready-output\n")
+        collector._write_collector_record(
+            sup1.output_store.output_dir,
+            job_id,
+            {"job_id": job_id, "status": "ready"},
+        )
+        sup1.close()
+
+        sup2 = Supervisor(load_config(cfg_path))
+        try:
+            # Startup & first poll see collector at 'ready': must stay unknown, quarantined, and tracked.
+            assert job_id in sup2._pending_guardian_jobs
+            assert sup2._recheck_guardian_jobs_once() == 1
+            assert job_id in sup2._pending_guardian_jobs
+            res_mid = sup2._result({"job_id": job_id})
+            assert res_mid["state"] == "unknown"
+            assert res_mid["quarantined"] is True
+            assert res_mid["collector"]["state"] == "ready"
+            assert job_id in sup2._holders(workspace)
+
+            # Now let collector finalize output and transition to 'exited_ok'.
+            sup2.output_store.finalize(job_id)
+            collector._write_collector_record(
+                sup2.output_store.output_dir,
+                job_id,
+                {"job_id": job_id, "status": "exited_ok"},
+            )
+
+            assert sup2._recheck_guardian_jobs_once() == 0
+            assert job_id not in sup2._pending_guardian_jobs
+            res_done = sup2._result({"job_id": job_id})
+            assert res_done["state"] == "succeeded"
+            assert res_done["execution_evidence"]["exit_code"] == 0
+            assert res_done["verified"] is False
+            assert res_done["quarantined"] is False
+            assert res_done["finalized"] is True
+            assert "collector-ready-output" in res_done["output"]
+            assert WorkspaceLockStore().owner(workspace) is None
+        finally:
+            sup2.close()
+    finally:
+        shutil.rmtree(state_dir, ignore_errors=True)

@@ -330,9 +330,14 @@ async def test_restarted_supervisor_resolves_gated_guardian_job_without_another_
         )
 
         assert result["job_id"] == job_id, result
+        last_reason = (result.get("history") or [{}])[-1].get("reason")
+        collector_status = (result.get("collector") or {}).get("state")
         assert result["state"] == "failed", (
-            f"MCP still reports {result['state']!r} for the job after the worker "
-            f"exited, without another restart: {result}"
+            f"MCP still reports state={result.get('state')!r}, "
+            f"quarantined={result.get('quarantined')!r}, "
+            f"collector_status={collector_status!r}, "
+            f"journal_reason={last_reason!r} "
+            f"for the job after the worker exited, without another restart: {result}"
         )
         assert result["execution_evidence"]["exit_code"] == WORKER_EXIT_CODE, result
         assert result["verified"] is False, result
