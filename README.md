@@ -180,6 +180,8 @@ Failed worker executions return an unsuccessful result and cause `run` to exit n
 
 ## V1 Quickstart (Local Supervisor & MCP)
 
+The [local v1 milestone](docs/local-v1-milestone.md) records the first working build and its acceptance evidence.
+
 For durable, guardian-backed local dispatch against Git worktrees, use the
 [local supervisor & MCP runbook](docs/local-agy-setup.md) and the reusable
 supervisor CLI (`switchyard.supervisor.local`):
