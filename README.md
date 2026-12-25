@@ -180,6 +180,20 @@ Failed worker executions return an unsuccessful result and cause `run` to exit n
 
 ## V1 Quickstart (Local Supervisor & MCP)
 
+From an existing Git project with at least one commit, open a named session:
+
+```bash
+switchyard init cli-validation
+```
+
+This creates branch `switchyard/cli-validation` from the project's current
+commit and opens the interactive prompt in a separate worktree under
+`~/.switchyard/worktrees/`. Run the same command from that project to reopen
+the worktree and its retained job state. Use `/quit` to return to your
+original terminal directory. Agy is the default worker. To select a
+configured worker, run `switchyard --config /path/to/workers.toml init cli-validation --worker NAME`.
+
+
 Install Switchyard from the repository with `python -m pip install .`.
 With Agy installed and signed in, open a terminal at the root of your
 Git worktree and run `switchyard-shell`. Type a prompt and press Enter.
