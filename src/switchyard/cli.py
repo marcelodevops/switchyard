@@ -123,6 +123,10 @@ def create_parser() -> argparse.ArgumentParser:
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
 
+    p_init = subparsers.add_parser("init", help="Open a named Git worktree and start an interactive prompt")
+    p_init.add_argument("name", help="Name of the worktree and its Switchyard session")
+    p_init.add_argument("--worker", default="agy", help="Configured worker to dispatch to")
+
     # Subcommand: workers
     subparsers.add_parser("workers", help="List registered workers")
 
@@ -175,6 +179,15 @@ def main(argv: list[str] | None = None) -> int:
     """Main CLI entrypoint."""
     parser = create_parser()
     args = parser.parse_args(argv)
+    if args.command == "init":
+        from switchyard.named_session import run_named_session
+
+        try:
+            return run_named_session(args.name, worker=args.worker, workers_config=args.config)
+        except (OSError, ValueError) as exc:
+            print(f"Error preparing Switchyard session: {exc}", file=sys.stderr)
+            return 1
+
     try:
         registry = (
             build_registry_from_config(args.config)
