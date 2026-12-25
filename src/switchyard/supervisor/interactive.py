@@ -1,0 +1,92 @@
+"""Interactive terminal input for local supervisor dispatch."""
+from __future__ import annotations
+
+import argparse
+from pathlib import Path
+from uuid import uuid4
+
+from .client import ProtocolError, SupervisorClient, SupervisorUnavailable
+from .local import LocalSupervisorSession, parse_workspace_arg
+
+
+def _show_result(client: SupervisorClient, job_id: str) -> None:
+    result = client.result(job_id)
+    print(f"Job {job_id} · {result['state']}")
+    if result.get("quarantined"):
+        print("Workspace quarantined. See the local supervisor runbook for recovery.")
+    while True:
+        output = result.get("output", "")
+        if output:
+            print(output, end="" if output.endswith("\n") else "\n")
+        if not result.get("has_more"):
+            break
+        result = client.result(job_id, offset=result["next_offset"])
+    if result.get("truncated"):
+        print("Output was truncated.")
+    if result.get("output_incomplete"):
+        print("Output may be incomplete.")
+
+
+def _prompt_loop(client: SupervisorClient, worker: str) -> None:
+    print("Enter a prompt, /result JOB_ID to inspect a job, or /quit to exit.")
+    while True:
+        try:
+            prompt = input("switchyard> ").strip()
+        except EOFError:
+            return
+        if prompt == "/quit":
+            return
+        if not prompt:
+            continue
+        if prompt == "/result" or prompt.startswith("/result "):
+            _, _, job_id = prompt.partition(" ")
+            if not job_id.strip():
+                print("Usage: /result JOB_ID")
+                continue
+            try:
+                _show_result(client, job_id.strip())
+            except (ProtocolError, SupervisorUnavailable) as exc:
+                print(f"Could not read result: {exc}")
+            continue
+        key = uuid4().hex
+        print(f"Submitting to {worker}. Idempotency key: {key}", flush=True)
+        try:
+            submitted = client.submit(worker, "workspace", prompt, idempotency_key=key)
+        except (ProtocolError, SupervisorUnavailable) as exc:
+            print(f"Submission did not return a job ID: {exc}")
+            continue
+        job_id = submitted["job_id"]
+        print(f"Job {job_id} accepted.", flush=True)
+        try:
+            while client.wait(job_id)["state"] in {"queued", "running"}:
+                pass
+            _show_result(client, job_id)
+        except (ProtocolError, SupervisorUnavailable) as exc:
+            print(f"Could not retrieve job {job_id}: {exc}")
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="switchyard-shell", description="Dispatch prompts from a local Git worktree."
+    )
+    parser.add_argument("worktree", type=Path, nargs="?", default=Path.cwd())
+    parser.add_argument("--worker", default="agy")
+    parser.add_argument("--workers-config", type=Path)
+    parser.add_argument("--state-dir", type=Path)
+    args = parser.parse_args(argv)
+
+    try:
+        alias, root = parse_workspace_arg(f"workspace={args.worktree}")
+        with LocalSupervisorSession(
+            {alias: root}, state_dir=args.state_dir, workers_config=args.workers_config
+        ) as session:
+            client = session.client
+            assert client is not None
+            print(f"Worker: {args.worker}\nWorktree: {root}\nState: {session.state_dir}")
+            _prompt_loop(client, args.worker)
+    except KeyboardInterrupt:
+        print("\nSession stopped. Job records remain in the supervisor state directory.")
+        return 130
+    except (OSError, RuntimeError, ValueError, ProtocolError) as exc:
+        parser.exit(1, f"switchyard-shell: {exc}\n")
+    return 0

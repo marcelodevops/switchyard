@@ -180,6 +180,19 @@ Failed worker executions return an unsuccessful result and cause `run` to exit n
 
 ## V1 Quickstart (Local Supervisor & MCP)
 
+Install Switchyard from the repository with `python -m pip install .`.
+With Agy installed and signed in, open a terminal at the root of your
+Git worktree and run `switchyard-shell`. Type a prompt and press Enter.
+The session starts a local supervisor, prints each job's ID and result,
+and retains its state directory when you exit with `/quit` or EOF.
+
+Use `switchyard-shell /path/to/worktree` to choose another checkout.
+Use `--workers-config /path/to/workers.toml --worker NAME` to choose a
+configured worker. Enter `/result JOB_ID` to inspect an existing job in
+the session. Pass `--state-dir PATH` to reuse a stopped supervisor's
+state directory with the same worktree.
+
+
 The [local v1 milestone](docs/local-v1-milestone.md) records the first working build and its acceptance evidence.
 
 For durable, guardian-backed local dispatch against Git worktrees, use the

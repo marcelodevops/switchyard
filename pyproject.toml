@@ -26,6 +26,7 @@ tools = [
 ]
 
 [project.scripts]
+switchyard-shell = "switchyard.supervisor.interactive:main"
 switchyard = "switchyard.cli:main"
 eiren-tools = "switchyard.eiren_tools:main"
 switchyard-reconcile = "switchyard.reconcile_cli:main"
