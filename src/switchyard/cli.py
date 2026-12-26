@@ -128,10 +128,14 @@ def create_parser() -> argparse.ArgumentParser:
     p_init.add_argument("name", help="Name of the worktree and its Switchyard session")
     p_init.add_argument("--worker", help="Configured worker to dispatch to")
     p_init.add_argument("--detach", action="store_true", help="Start a persistent supervisor and print MCP connection details")
+    p_init.add_argument("--connect", choices=["codex"], help="Register this named session with a client (implies --detach)")
     p_init.add_argument(
         "--additional-worktree", action="append", default=[], metavar="NAME",
         help="Create another isolated named worktree for the detached supervisor (repeatable)",
     )
+
+    p_connect = subparsers.add_parser("connect", help="Register an already running named session with Codex")
+    p_connect.add_argument("name", help="Existing named session in the current project")
 
     # Subcommand: workers
     subparsers.add_parser("workers", help="List registered workers")
@@ -202,10 +206,20 @@ def main(argv: list[str] | None = None) -> int:
         try:
             return run_named_session(
                 args.name, worker=args.worker, workers_config=args.config,
-                detached=args.detach, additional_worktrees=args.additional_worktree,
+                detached=args.detach or args.connect is not None,
+                additional_worktrees=args.additional_worktree, connect=args.connect,
             )
         except (OSError, RuntimeError, ValueError) as exc:
             print(f"Error preparing Switchyard session: {exc}", file=sys.stderr)
+            return 1
+
+    if args.command == "connect":
+        from switchyard.named_session import connect_named_session
+
+        try:
+            return connect_named_session(args.name)
+        except (OSError, RuntimeError, ValueError) as exc:
+            print(f"Error connecting Switchyard session: {exc}", file=sys.stderr)
             return 1
 
     try:

@@ -115,3 +115,63 @@ def test_init_rejects_duplicate_additional_names_before_creating_worktree(tmp_pa
         "init", "acceptance", "--detach", "--additional-worktree", "acceptance",
     ]) == 1
     assert not (tmp_path / ".switchyard").exists()
+
+
+def test_init_connect_codex_implies_detached_and_registers_session(tmp_path, monkeypatch):
+    from switchyard.supervisor import local
+    repo = _repo(tmp_path)
+    monkeypatch.chdir(repo)
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    calls = []
+    monkeypatch.setattr(local, "main", lambda args: calls.append(args) or 0)
+    assert main(["init", "acceptance", "--connect", "codex",
+                 "--additional-worktree", "codex-task"]) == 0
+    args = calls[0]
+    assert args[0] == "up"
+    session_id = Path(args[args.index("--state-dir") + 1]).name
+    assert args[args.index("--connect-codex") + 1] == f"switchyard-{session_id}"
+
+
+def test_connect_existing_session_verifies_supervisor_before_registration(tmp_path, monkeypatch):
+    import tempfile
+    from switchyard import codex_connection
+    from switchyard.supervisor import SupervisorClient, write_local_configs
+
+    # Keep state paths short enough for macOS Unix socket validation.
+    with tempfile.TemporaryDirectory(prefix="syc-", dir="/tmp") as raw:
+        home = Path(raw)
+        repo = _repo(tmp_path)
+        monkeypatch.chdir(repo)
+        monkeypatch.setattr(Path, "home", lambda: home)
+        worktree, state = prepare_worktree("pilot", repo, home / ".switchyard")
+        write_local_configs(state, {"workspace": worktree})
+        socket = state.resolve() / "supervisor.sock"
+        calls = []
+
+        def ping(self):
+            return {
+                "supervisor_pid": 123,
+                "state_dir": str(state.resolve()),
+                "socket_path": str(socket),
+                "journal_healthy": True,
+                "output_healthy": True,
+            }
+
+        monkeypatch.setattr(SupervisorClient, "ping", ping)
+        monkeypatch.setattr(codex_connection, "register_codex_mcp",
+                            lambda *args: calls.append(args) or {"created": True})
+        assert main(["connect", "pilot"]) == 0
+        assert calls == [(f"switchyard-{state.name}", state.resolve(), socket)]
+
+        monkeypatch.setattr(SupervisorClient, "ping",
+                            lambda self: {**ping(self), "journal_healthy": False})
+        assert main(["connect", "pilot"]) == 1
+        assert len(calls) == 1
+
+
+def test_connect_missing_session_does_not_create_worktree(tmp_path, monkeypatch):
+    repo = _repo(tmp_path)
+    monkeypatch.chdir(repo)
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    assert main(["connect", "missing"]) == 1
+    assert not (tmp_path / ".switchyard").exists()

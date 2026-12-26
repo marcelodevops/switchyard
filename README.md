@@ -218,6 +218,26 @@ directory and keep the supervisor running. Use
 and `python -m switchyard.supervisor.local stop --state-dir PATH` to stop it.
 An already-running named state directory is not overwritten.
 
+To register the ready supervisor directly with Codex/Eiren, use:
+
+```bash
+switchyard init acceptance --connect codex --additional-worktree codex-task
+```
+
+`--connect codex` implies detached mode. Switchyard uses the Codex MCP CLI
+to register a stable per-project/session name (`switchyard-<session-id>`)
+and pins the current Switchyard package. An identical entry is reused;
+a conflicting entry is never intentionally overwritten. The response includes
+the verified registration name. Start a fresh Codex/ChatGPT session to load
+the new MCP configuration; an existing session cannot acquire new tools
+automatically.
+
+For an already running named supervisor, or if MCP registration failed after
+startup, use `switchyard connect acceptance` from the same Git project.
+This checks the current supervisor identity and health before registering;
+it does not create a worktree or restart the supervisor. The registration
+remains in the global Codex configuration until explicitly removed by the user.
+
 
 Install Switchyard from the repository with `python -m pip install .`.
 With Agy installed and signed in, open a terminal at the root of your
