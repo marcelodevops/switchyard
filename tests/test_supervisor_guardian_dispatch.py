@@ -476,3 +476,37 @@ def test_guardian_retains_quarantine_when_worker_descendant_closes_output_and_st
             except ProcessLookupError:
                 pass
         shutil.rmtree(state_dir, ignore_errors=True)
+
+
+def test_guardian_dispatch_enforces_configured_worker_deadline(tmp_path: Path) -> None:
+    state_dir = _make_state_dir()
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    (workspace / ".git").mkdir()
+    worker_bin = _make_worker_script(
+        tmp_path / "stub.py",
+        "import time\nprint('started', flush=True)\ntime.sleep(15)",
+    )
+    workers_cfg = _write_workers_toml(tmp_path / "workers.toml", worker_bin, kind="agy")
+    workers_cfg.write_text(workers_cfg.read_text().replace("timeout = 30", "timeout = 1"))
+    cfg_path = _write_supervisor_toml(state_dir, workspace, workers_cfg, guardian_enabled=True)
+    proc = client = None
+    try:
+        proc, client = _start_supervisor_proc(cfg_path, state_dir)
+        job_id = client.submit("fake-worker", "w1", "deadline test")["job_id"]
+        result = client.wait(job_id, timeout_seconds=8)
+        assert result["state"] == "unknown"
+        assert result["quarantined"] is True
+        assert result["finalized"] is True
+        assert "deadline exceeded" in result["history"][-1]["reason"]
+        exit_record = execution_evidence.read_record(
+            execution_evidence.record_path(state_dir, job_id, execution_evidence.EXIT),
+            kind=execution_evidence.EXIT,
+        )
+        assert exit_record.ok
+        assert exit_record.payload["execution_timed_out"] is True
+        assert exit_record.payload["termination"]["signal"] == signal.SIGKILL
+    finally:
+        if proc is not None and client is not None:
+            _stop_proc(proc, client)
+        shutil.rmtree(state_dir, ignore_errors=True)

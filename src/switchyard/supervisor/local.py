@@ -92,7 +92,7 @@ def write_local_configs(
     max_jobs: int = 16,
     agy_bin: str = "agy",
     agy_effort: str = "low",
-    agy_timeout: int = 120,
+    agy_timeout: int = 1800,
 ) -> tuple[Path, Path]:
     """Write ``supervisor.toml`` (and default Agy ``workers.toml`` if omitted)."""
     if not workspaces:
@@ -187,7 +187,7 @@ def _launch_local_supervisor(
     guardian_enabled: bool = True,
     heartbeat_interval: float = 0.25,
     max_jobs: int = 16,
-    ready_timeout: float = 10.0,
+    ready_timeout: float = 60.0,
     python_executable: str = sys.executable,
     detached: bool = False,
 ) -> tuple[Path, Path, Path, subprocess.Popen, SupervisorClient]:
@@ -251,7 +251,7 @@ class LocalSupervisorSession:
     guardian_enabled: bool = True
     heartbeat_interval: float = 0.25
     max_jobs: int = 16
-    ready_timeout: float = 10.0
+    ready_timeout: float = 60.0
     python_executable: str = sys.executable
 
     def __post_init__(self) -> None:
@@ -369,7 +369,7 @@ def run_parallel_tasks(
     client: SupervisorClient,
     tasks: Sequence[Mapping[str, Any]],
     *,
-    poll_interval: float = 0.25,
+    poll_interval: float = 5.0,
     timeout: float = 1800.0,
     on_event: Callable[[dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
@@ -598,10 +598,11 @@ def _build_parser() -> argparse.ArgumentParser:
             help="Disable guardian_enabled (enabled by default for local Agy setup)",
         )
         p.add_argument("--heartbeat-interval", type=float, default=0.25)
-        p.add_argument("--ready-timeout", type=float, default=10.0)
+        p.add_argument("--ready-timeout", type=float, default=60.0)
 
     up_p = sub.add_parser("up", help="Write configs, start supervisor in background, and wait for readiness")
     _add_common(up_p)
+    up_p.add_argument("--connect-codex", metavar="MCP_NAME", help="Register the ready supervisor with Codex")
 
     run_p = sub.add_parser("run", help="Start supervisor, run a command with socket/state env vars, then stop")
     _add_common(run_p)
@@ -642,8 +643,8 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Disable guardian_enabled for a supervisor started from --workspace",
     )
     parallel_p.add_argument("--heartbeat-interval", type=float, default=0.25)
-    parallel_p.add_argument("--ready-timeout", type=float, default=10.0)
-    parallel_p.add_argument("--poll-interval", type=float, default=0.25)
+    parallel_p.add_argument("--ready-timeout", type=float, default=60.0)
+    parallel_p.add_argument("--poll-interval", type=float, default=5.0)
     parallel_p.add_argument("--timeout", type=float, default=1800.0, help="Overall wait timeout in seconds")
     parallel_p.add_argument("--output", type=Path, default=None, help="Also write the JSON report to this path")
 
@@ -668,27 +669,35 @@ def main(argv: Sequence[str] | None = None) -> int:
             ready_timeout=args.ready_timeout,
             detached=True,
         )
-        print(
-            json.dumps(
-                {
-                    "state_dir": str(state_dir),
-                    "socket_path": str(socket_path),
-                    "config_path": str(cfg_path),
-                    "workers_config": str(workers_path),
-                    "pid": proc.pid,
-                    "mcp_command": [
-                        sys.executable,
-                        "-m",
-                        "switchyard.supervisor_mcp",
-                        "--supervisor-socket",
-                        str(socket_path),
-                        "--supervisor-state-dir",
-                        str(state_dir),
-                    ],
-                },
-                indent=2,
-            )
-        )
+        report = {
+            "state_dir": str(state_dir),
+            "socket_path": str(socket_path),
+            "config_path": str(cfg_path),
+            "workers_config": str(workers_path),
+            "workspaces": {alias: str(root) for alias, root in workspaces.items()},
+            "pid": proc.pid,
+            "mcp_command": [
+                sys.executable,
+                "-m",
+                "switchyard.supervisor_mcp",
+                "--supervisor-socket",
+                str(socket_path),
+                "--supervisor-state-dir",
+                str(state_dir),
+            ],
+        }
+        if args.connect_codex:
+            from ..codex_connection import register_codex_mcp
+            try:
+                report["mcp_registration"] = register_codex_mcp(
+                    args.connect_codex, state_dir, socket_path,
+                )
+            except (OSError, RuntimeError, ValueError) as exc:
+                report["mcp_registration_error"] = str(exc)
+                print(json.dumps(report, indent=2))
+                print("Supervisor remains running; inspect the registration before retrying.", file=sys.stderr)
+                return 1
+        print(json.dumps(report, indent=2))
         return 0
 
     if args.command == "run":

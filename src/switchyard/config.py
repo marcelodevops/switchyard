@@ -1,6 +1,7 @@
 """TOML configuration loading for worker registries."""
 
 import os
+import math
 import tomllib
 from pathlib import Path
 from typing import Any
@@ -78,8 +79,8 @@ def _build_worker(entry: Any) -> OpenAICompatibleWorker | AgyWorker | QoderWorke
         model = entry.get("model")
         if model is not None and (not isinstance(model, str) or not model.strip()):
             raise ValueError("model must be a non-empty string")
-        timeout = entry.get("timeout", 60)
-        if not isinstance(timeout, (int, float)) or isinstance(timeout, bool) or timeout <= 0:
+        timeout = entry.get("timeout", 1800)
+        if not isinstance(timeout, (int, float)) or isinstance(timeout, bool) or not math.isfinite(timeout) or timeout <= 0:
             raise ValueError("timeout must be a positive number")
         return AgyWorker(
             **common,
@@ -96,8 +97,8 @@ def _build_worker(entry: Any) -> OpenAICompatibleWorker | AgyWorker | QoderWorke
         model = entry.get("model")
         if model is not None and (not isinstance(model, str) or not model.strip()):
             raise ValueError("model must be a non-empty string")
-        timeout = entry.get("timeout", 60)
-        if not isinstance(timeout, (int, float)) or isinstance(timeout, bool) or timeout <= 0:
+        timeout = entry.get("timeout", 1800)
+        if not isinstance(timeout, (int, float)) or isinstance(timeout, bool) or not math.isfinite(timeout) or timeout <= 0:
             raise ValueError("timeout must be a positive number")
         return QoderWorker(
             **common,
@@ -113,8 +114,8 @@ def _build_worker(entry: Any) -> OpenAICompatibleWorker | AgyWorker | QoderWorke
         model = entry.get("model")
         if model is not None and (not isinstance(model, str) or not model.strip()):
             raise ValueError("model must be a non-empty string")
-        timeout = entry.get("timeout", 120)
-        if not isinstance(timeout, (int, float)) or isinstance(timeout, bool) or timeout <= 0:
+        timeout = entry.get("timeout", 1800)
+        if not isinstance(timeout, (int, float)) or isinstance(timeout, bool) or not math.isfinite(timeout) or timeout <= 0:
             raise ValueError("timeout must be a positive number")
         return CopilotWorker(
             **common,
@@ -145,7 +146,7 @@ def _build_worker(entry: Any) -> OpenAICompatibleWorker | AgyWorker | QoderWorke
             raise ValueError(f"environment variable '{api_key_env}' is not set")
 
     timeout = entry.get("timeout", 30)
-    if not isinstance(timeout, (int, float)) or isinstance(timeout, bool) or timeout <= 0:
+    if not isinstance(timeout, (int, float)) or isinstance(timeout, bool) or not math.isfinite(timeout) or timeout <= 0:
         raise ValueError("timeout must be a positive number")
 
     return OpenAICompatibleWorker(

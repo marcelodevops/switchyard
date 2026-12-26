@@ -67,7 +67,7 @@ python -m switchyard.supervisor.local parallel \
 }
 ```
 
-`name` and `idempotency_key` are optional. `--poll-interval` controls polling cadence, `--timeout` bounds the overall wait, and the command exits `0` only when every task ends `succeeded` (timeouts, submit errors, and non-`succeeded` terminal states exit `1` and are recorded in the report).
+`name` and `idempotency_key` are optional. `--poll-interval` controls polling cadence (default 5 seconds), `--timeout` bounds the overall wait, and the command exits `0` only when every task ends `succeeded` (timeouts, submit errors, and non-`succeeded` terminal states exit `1` and are recorded in the report).
 
 `overlapped` measures whether two distinct jobs (different `job_id` values) were observed running at the same time. It is true only when a single supervisor job-list response includes both job IDs and shows both in the `running` state in that same response; per-job result calls are used only for status and output. If the job list is unavailable or omits a job, overlap is not inferred from separate per-job result calls. Duplicate task entries that replay the same `job_id` are treated as one execution and never count as overlap, and strictly sequential jobs (where one finishes before the other starts) do not count. Polling timeouts are reported separately from the last observed supervisor state: a timed-out task keeps its last observed `state` (for example `running`) and sets `timed_out`/`timeout`/`poll_timed_out`/`poll_timeout` to true; its `job_id` is retained for later lookup.
 
@@ -76,7 +76,7 @@ Common flags for `up` and `run`:
 - `--workspace ALIAS=PATH`: Repeatable Git checkout/worktree mapping.
 - `--workers-config PATH`: Optional existing `workers.toml` (defaults to a generated local `agy` config).
 - `--no-guardian`: Disable `guardian_enabled` (enabled by default).
-- `--heartbeat-interval SECONDS` (default `0.25`) and `--ready-timeout SECONDS` (default `10.0`).
+- `--heartbeat-interval SECONDS` (default `0.25`) and `--ready-timeout SECONDS` (default `60.0`).
 
 Concurrency & lifecycle guarantees:
 - Holds `supervisor.lock` exclusively across config generation and passes the descriptor to the spawned child (`SWITCHYARD_SUPERVISOR_LOCK_FD`), so concurrent `up`/`run` or direct `server run` calls fail closed before modifying configs in an occupied state directory.
@@ -96,8 +96,25 @@ speed = "fast"
 cost = "medium"
 bin_path = "agy"
 effort = "low"
-timeout = 120
+timeout = 1800
 ```
+
+### Worker timing
+
+The generated CLI-worker configuration sets `timeout = 1800` seconds (30 minutes).
+Explicit existing worker timeout settings remain authoritative. Guardian-backed
+dispatch passes that worker-specific deadline to the guardian, which owns the
+worker independently of the supervisor. Set `guardian_startup_timeout` in
+`[supervisor]` to change the default 60-second OS exec-status handshake; this
+does not measure the model's first response. The local supervisor readiness
+wait also defaults to 60 seconds. The interactive shell and parallel driver
+default to a configurable 5-second poll interval; use a shorter interval to
+observe very brief concurrent jobs.
+
+A deadline-triggered signal is recorded as termination evidence, never as
+proof of successful execution. An ambiguous execution remains quarantined
+until reconciliation. The legacy non-guardian launcher does not yet enforce
+this deadline; use the default guardian-enabled local workflow.
 
 ## 2. Supervisor Configuration (`supervisor.toml`) with Guardian Opt-In
 
@@ -223,7 +240,7 @@ capabilities = ["coding", "debugging", "repo-editing"]
 speed = "medium"
 cost = "medium"
 bin_path = "codex"
-timeout = 180
+timeout = 1800
 ```
 
 Invokes `codex exec --json --ephemeral --sandbox workspace-write -c mcp_servers.switchyard-dispatch.enabled=false --cd <root> -` with prompt on stdin. Verified in gated supervisor-`SIGKILL` restart recovery at [`23155c5`](https://github.com/marcelodevops/switchyard/commit/23155c5) (`job_id = 089e649baac74ca295d2c54e52aa5486`, `state = "succeeded"`, `exit_code = 0`, `verified = false`, `quarantined = false`, `finalized = true`, deliverable written inside the assigned worktree, idempotent replay `created = false, replayed = true`).

@@ -12,6 +12,7 @@ from dataclasses import dataclass
 import fcntl
 import hmac
 import json
+import math
 import os
 from pathlib import Path
 import platform
@@ -299,6 +300,7 @@ class SupervisorConfig:
     max_read_bytes: int = DEFAULT_MAX_READ_BYTES
     guardian_enabled: bool = False
     guardian_recovery_timeout: float = 3600.0
+    guardian_startup_timeout: float = 60.0
 
 
 def load_config(path: Path) -> SupervisorConfig:
@@ -352,6 +354,10 @@ def load_config(path: Path) -> SupervisorConfig:
         or guardian_recovery_timeout <= 0
     ):
         raise ValueError("guardian_recovery_timeout must be a positive number")
+    guardian_startup_timeout = sup.get("guardian_startup_timeout", 60.0)
+    if (type(guardian_startup_timeout) not in (int, float)
+            or not math.isfinite(guardian_startup_timeout) or guardian_startup_timeout <= 0):
+        raise ValueError("guardian_startup_timeout must be a finite positive number")
     raw_workspaces = data.get("workspaces", {})
     if not isinstance(raw_workspaces, dict) or not raw_workspaces:
         raise ValueError("at least one workspace must be configured")
@@ -379,6 +385,7 @@ def load_config(path: Path) -> SupervisorConfig:
         max_read_bytes=max_read_bytes,
         guardian_enabled=guardian_enabled,
         guardian_recovery_timeout=float(guardian_recovery_timeout),
+        guardian_startup_timeout=float(guardian_startup_timeout),
     )
 
 
@@ -1781,6 +1788,7 @@ class Supervisor:
                 job_id=job_id,
                 root=root,
                 cmd=cmd,
+                execution_timeout=selected.timeout,
                 env=env,
                 stdin_bytes=stdin_bytes,
                 prep=prep,
@@ -1976,6 +1984,7 @@ class Supervisor:
         job_id: str,
         root: Path,
         cmd: list[str],
+        execution_timeout: float,
         env: dict[str, str],
         stdin_bytes: bytes | None,
         prep: dict,
@@ -2017,6 +2026,8 @@ class Supervisor:
             launch_generation=prep["launch_generation"],
             worker_log=None,
             worker_argv=tuple(cmd),
+            execution_timeout=execution_timeout,
+            startup_timeout=self.config.guardian_startup_timeout,
         )
         try:
             popen = guardian.spawn(

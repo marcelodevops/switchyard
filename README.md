@@ -119,7 +119,7 @@ speed = "fast"
 cost = "medium"
 bin_path = "agy"
 effort = "low"
-timeout = 60
+timeout = 1800
 
 [[workers]]
 name = "qoder"
@@ -129,7 +129,7 @@ speed = "medium"
 cost = "low"
 bin_path = "qoder"
 model = "Qwen3.8-Flash"
-timeout = 60
+timeout = 1800
 
 [[workers]]
 name = "copilot"
@@ -138,7 +138,7 @@ capabilities = ["coding", "debugging", "repo-editing", "quick-edits"]
 speed = "medium"
 cost = "medium"
 bin_path = "copilot"
-timeout = 120
+timeout = 1800
 ```
 
 Keep API keys out of TOML files. Set the referenced environment variable before invoking
@@ -198,6 +198,46 @@ the worktree and its retained job state. Use `/quit` to return to your
 original terminal directory. Agy is preferred when configured. Otherwise the first enabled saved worker is used. To select a
 configured worker, run `switchyard --config /path/to/workers.toml init cli-validation --worker NAME`.
 
+For an external MCP coordinator, create a persistent named session and optional
+additional isolated worktrees in one command:
+
+```bash
+switchyard init acceptance --detach \
+  --additional-worktree agy-task \
+  --additional-worktree codex-task
+```
+
+The JSON response includes the state directory, the socket, the complete workspace
+mapping, and the MCP command. Register that command in your MCP client to connect
+to this session; the command does not edit client settings automatically. The
+primary worktree is named `workspace` in dispatch tools; the others use their
+provided names. Configure multiple agents using `switchyard setup` or provide
+`--config` before `init`. Detached sessions leave your shell in its original
+directory and keep the supervisor running. Use
+`python -m switchyard.supervisor.local status --state-dir PATH` to check it
+and `python -m switchyard.supervisor.local stop --state-dir PATH` to stop it.
+An already-running named state directory is not overwritten.
+
+To register the ready supervisor directly with Codex/Eiren, use:
+
+```bash
+switchyard init acceptance --connect codex --additional-worktree codex-task
+```
+
+`--connect codex` implies detached mode. Switchyard uses the Codex MCP CLI
+to register a stable per-project/session name (`switchyard-<session-id>`)
+and pins the current Switchyard package. An identical entry is reused;
+a conflicting entry is never intentionally overwritten. The response includes
+the verified registration name. Start a fresh Codex/ChatGPT session to load
+the new MCP configuration; an existing session cannot acquire new tools
+automatically.
+
+For an already running named supervisor, or if MCP registration failed after
+startup, use `switchyard connect acceptance` from the same Git project.
+This checks the current supervisor identity and health before registering;
+it does not create a worktree or restart the supervisor. The registration
+remains in the global Codex configuration until explicitly removed by the user.
+
 
 Install Switchyard from the repository with `python -m pip install .`.
 With Agy installed and signed in, open a terminal at the root of your
@@ -253,14 +293,17 @@ before modifying configs), and signals only its own child on cleanup.
 Register `switchyard.supervisor_mcp` with your MCP client using the printed
 `--supervisor-socket` and `--supervisor-state-dir` arguments.
 
-### Tested V1 Worker Configurations
+### V1 Worker Configurations
 
-- **Agy** (`kind = "agy"`, `bin_path = "agy"`, `effort = "low"`, `timeout = 120`):
+Recommended timeout values below are 30 minutes; historical test evidence
+references the worker integration, not the newly recommended timeout.
+
+- **Agy** (`kind = "agy"`, `bin_path = "agy"`, `effort = "low"`, `timeout = 1800`):
   invokes `agy --no-server -p <prompt> --output-format json`; verified on
   [`a5a5373`](https://github.com/marcelodevops/switchyard/commit/a5a5373)
   and in gated supervisor-`SIGKILL` restart recovery on
   [`f922b07`](https://github.com/marcelodevops/switchyard/commit/f922b07).
-- **Codex** (`kind = "codex"`, `bin_path = "codex"`, `timeout = 180`):
+- **Codex** (`kind = "codex"`, `bin_path = "codex"`, `timeout = 1800`):
   invokes `codex exec --json --ephemeral --sandbox workspace-write -c mcp_servers.switchyard-dispatch.enabled=false --cd <root> -`;
   verified in gated supervisor-`SIGKILL` restart recovery and idempotent replay on
   [`23155c5`](https://github.com/marcelodevops/switchyard/commit/23155c5).

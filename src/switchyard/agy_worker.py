@@ -20,7 +20,7 @@ class AgyWorker(Worker):
         speed: Speed = Speed.FAST,
         cost: Cost = Cost.MEDIUM,
         available: bool = True,
-        timeout: float = 60.0,
+        timeout: float = 1800.0,
         bin_path: str = "agy",
         effort: str | None = None,
         model: str | None = None,

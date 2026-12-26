@@ -10,7 +10,7 @@ import tomllib
 
 from .config import build_registry_from_config
 
-_WORKERS = {"agy": 120, "codex": 180, "opencode": 1800}
+_WORKERS = {"agy": 1800, "codex": 1800, "opencode": 1800}
 
 
 def saved_workers_path() -> Path:
