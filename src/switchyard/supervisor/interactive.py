@@ -5,6 +5,8 @@ import argparse
 from pathlib import Path
 from uuid import uuid4
 
+from ..config import build_registry_from_config
+from ..worker_setup import saved_workers_path
 from .client import ProtocolError, SupervisorClient, SupervisorUnavailable
 from .local import LocalSupervisorSession, parse_workspace_arg
 
@@ -70,20 +72,31 @@ def main(argv: list[str] | None = None) -> int:
         prog="switchyard-shell", description="Dispatch prompts from a local Git worktree."
     )
     parser.add_argument("worktree", type=Path, nargs="?", default=Path.cwd())
-    parser.add_argument("--worker", default="agy")
+    parser.add_argument("--worker")
     parser.add_argument("--workers-config", type=Path)
     parser.add_argument("--state-dir", type=Path)
     args = parser.parse_args(argv)
 
     try:
         alias, root = parse_workspace_arg(f"workspace={args.worktree}")
+        config = args.workers_config
+        if config is None and saved_workers_path().exists():
+            config = saved_workers_path()
+        worker = args.worker or "agy"
+        if config is not None:
+            workers = build_registry_from_config(config.expanduser()).get_available_workers()
+            names = [entry.name for entry in workers]
+            if args.worker is None and worker not in names and names:
+                worker = names[0]
+            if worker not in names:
+                raise ValueError(f"worker {worker!r} is not enabled in {config}")
         with LocalSupervisorSession(
-            {alias: root}, state_dir=args.state_dir, workers_config=args.workers_config
+            {alias: root}, state_dir=args.state_dir, workers_config=config
         ) as session:
             client = session.client
             assert client is not None
-            print(f"Worker: {args.worker}\nWorktree: {root}\nState: {session.state_dir}")
-            _prompt_loop(client, args.worker)
+            print(f"Worker: {worker}\nWorktree: {root}\nState: {session.state_dir}")
+            _prompt_loop(client, worker)
     except KeyboardInterrupt:
         print("\nSession stopped. Job records remain in the supervisor state directory.")
         return 130
