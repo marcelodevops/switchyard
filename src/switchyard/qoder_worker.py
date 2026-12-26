@@ -20,7 +20,7 @@ class QoderWorker(Worker):
         speed: Speed = Speed.MEDIUM,
         cost: Cost = Cost.LOW,
         available: bool = True,
-        timeout: float = 60.0,
+        timeout: float = 1800.0,
         bin_path: str = "qoder",
         model: str | None = None,
     ) -> None:

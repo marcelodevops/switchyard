@@ -127,6 +127,11 @@ def create_parser() -> argparse.ArgumentParser:
     p_init = subparsers.add_parser("init", help="Open a named Git worktree and start an interactive prompt")
     p_init.add_argument("name", help="Name of the worktree and its Switchyard session")
     p_init.add_argument("--worker", help="Configured worker to dispatch to")
+    p_init.add_argument("--detach", action="store_true", help="Start a persistent supervisor and print MCP connection details")
+    p_init.add_argument(
+        "--additional-worktree", action="append", default=[], metavar="NAME",
+        help="Create another isolated named worktree for the detached supervisor (repeatable)",
+    )
 
     # Subcommand: workers
     subparsers.add_parser("workers", help="List registered workers")
@@ -195,8 +200,11 @@ def main(argv: list[str] | None = None) -> int:
         from switchyard.named_session import run_named_session
 
         try:
-            return run_named_session(args.name, worker=args.worker, workers_config=args.config)
-        except (OSError, ValueError) as exc:
+            return run_named_session(
+                args.name, worker=args.worker, workers_config=args.config,
+                detached=args.detach, additional_worktrees=args.additional_worktree,
+            )
+        except (OSError, RuntimeError, ValueError) as exc:
             print(f"Error preparing Switchyard session: {exc}", file=sys.stderr)
             return 1
 

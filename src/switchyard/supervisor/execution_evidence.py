@@ -904,6 +904,8 @@ def inspect(state_dir: Path, job_id: str) -> Evidence:
             f"execution is ambiguous ({basis}): the exec pipe closed without"
             " proving that the worker command was entered"
         )
+        if exit_record.ok and (exit_record.payload or {}).get("execution_timed_out") is True:
+            detail += "; guardian execution deadline exceeded"
         if termination is not None:
             observed = termination.get("signal") or termination.get("exit_code")
             detail += (

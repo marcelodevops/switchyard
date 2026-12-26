@@ -19,7 +19,7 @@ speed = "fast"
 cost = "medium"
 bin_path = "agy"
 effort = "low"
-timeout = 60
+timeout = 1800
 
 [[workers]]
 name = "qoder"
@@ -29,7 +29,7 @@ speed = "medium"
 cost = "low"
 bin_path = "qoder"
 model = "Qwen3.8-Flash"
-timeout = 60
+timeout = 1800
 
 [[workers]]
 name = "copilot"
@@ -38,5 +38,5 @@ capabilities = ["coding", "debugging", "repo-editing", "quick-edits"]
 speed = "medium"
 cost = "medium"
 bin_path = "copilot"
-timeout = 120
+timeout = 1800
 # Copilot runs non-interactively with auto-approved tools in its permitted workspace.

@@ -29,7 +29,7 @@ def _show_result(client: SupervisorClient, job_id: str) -> None:
         print("Output may be incomplete.")
 
 
-def _prompt_loop(client: SupervisorClient, worker: str) -> None:
+def _prompt_loop(client: SupervisorClient, worker: str, poll_interval: float = 5.0) -> None:
     print("Enter a prompt, /result JOB_ID to inspect a job, or /quit to exit.")
     while True:
         try:
@@ -60,7 +60,7 @@ def _prompt_loop(client: SupervisorClient, worker: str) -> None:
         job_id = submitted["job_id"]
         print(f"Job {job_id} accepted.", flush=True)
         try:
-            while client.wait(job_id)["state"] in {"queued", "running"}:
+            while client.wait(job_id, timeout_seconds=poll_interval)["state"] in {"queued", "running"}:
                 pass
             _show_result(client, job_id)
         except (ProtocolError, SupervisorUnavailable) as exc:
@@ -75,7 +75,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--worker")
     parser.add_argument("--workers-config", type=Path)
     parser.add_argument("--state-dir", type=Path)
+    parser.add_argument("--poll-interval", type=float, default=5.0)
     args = parser.parse_args(argv)
+    if not 0.05 <= args.poll_interval <= 300:
+        parser.error("--poll-interval must be between 0.05 and 300 seconds")
 
     try:
         alias, root = parse_workspace_arg(f"workspace={args.worktree}")
@@ -96,7 +99,7 @@ def main(argv: list[str] | None = None) -> int:
             client = session.client
             assert client is not None
             print(f"Worker: {worker}\nWorktree: {root}\nState: {session.state_dir}")
-            _prompt_loop(client, worker)
+            _prompt_loop(client, worker, args.poll_interval)
     except KeyboardInterrupt:
         print("\nSession stopped. Job records remain in the supervisor state directory.")
         return 130

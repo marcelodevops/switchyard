@@ -63,6 +63,7 @@ from __future__ import annotations
 import argparse
 from dataclasses import dataclass
 import errno as errno_module
+import math
 import os
 from pathlib import Path
 import select
@@ -91,7 +92,8 @@ EXIT_REFUSED = 78
 EXIT_EXEC_REFUSED = 127
 #: How long the exec-status pipe may stay open.  ``execve`` and a pre-exec death
 #: both settle it in microseconds; this only bounds a pathological child.
-EXEC_WAIT_SECONDS = 10.0
+EXEC_WAIT_SECONDS = 60.0
+DEFAULT_EXECUTION_TIMEOUT = 1800.0
 
 # What the exec-status pipe showed.  Only ``_EXEC_ERRNO`` and
 # ``_EXEC_UNREADABLE`` describe the child's own report; ``_EXEC_EOF`` is just a
@@ -112,6 +114,14 @@ class Config:
     launch_generation: str
     worker_log: Path | None
     worker_argv: tuple[str, ...]
+    execution_timeout: float = DEFAULT_EXECUTION_TIMEOUT
+    startup_timeout: float = EXEC_WAIT_SECONDS
+
+    def __post_init__(self) -> None:
+        for name in ("execution_timeout", "startup_timeout"):
+            value = getattr(self, name)
+            if type(value) not in (int, float) or not math.isfinite(value) or value <= 0:
+                raise ValueError(f"{name} must be a finite positive number")
 
 
 def guardian_log_path(state_dir: Path, job_id: str) -> Path:
@@ -127,6 +137,8 @@ def guardian_argv(config: Config) -> list[str]:
         "--job-id", config.job_id,
         "--launch-tag", config.launch_tag,
         "--launch-generation", config.launch_generation,
+        "--execution-timeout", str(config.execution_timeout),
+        "--startup-timeout", str(config.startup_timeout),
     ]
     if config.worker_log is None:
         argv.append("--worker-stdout")
@@ -309,6 +321,34 @@ def _reap(pid: int) -> int | None:
         return status
 
 
+def _reap_with_deadline(pid: int, deadline: float) -> tuple[int | None, bool]:
+    """Wait on our own unreaped child; kill its isolated group at deadline.
+
+    An unreaped child pins its PID, so it cannot be recycled between the
+    nonblocking wait and the group signal. Never signal an unrelated group.
+    """
+    while True:
+        try:
+            waited, status = os.waitpid(pid, os.WNOHANG)
+        except InterruptedError:
+            continue
+        except ChildProcessError:
+            return None, False
+        if waited:
+            return status, False
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            try:
+                if os.getpgid(pid) == pid:
+                    os.killpg(pid, signal.SIGKILL)
+                else:
+                    os.kill(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                return _reap(pid), False
+            return _reap(pid), True
+        time.sleep(min(0.05, remaining))
+
+
 def _termination(status: int | None) -> dict:
     """The observed termination, never a claim about the task."""
     if status is None:
@@ -451,6 +491,7 @@ def run(config: Config, *, preexec: Callable[[], None] | None = None) -> int:
     exec_r, exec_w = os.pipe()
     os.set_inheritable(exec_r, False)
     os.set_inheritable(exec_w, False)  # close-on-exec: it does not survive execve
+    execution_deadline = time.monotonic() + config.execution_timeout
     try:
         pid = os.fork()
     except OSError as exc:
@@ -470,10 +511,13 @@ def run(config: Config, *, preexec: Callable[[], None] | None = None) -> int:
     if config.worker_log is None:
         os.close(0)
 
-    observed, child_errno = _await_exec(exec_r, EXEC_WAIT_SECONDS)
+    observed, child_errno = _await_exec(
+        exec_r, min(config.startup_timeout, max(0.0, execution_deadline - time.monotonic()))
+    )
     os.close(exec_r)
     worker = _capture(pid)
     killed_by_guardian = False
+    execution_timed_out = False
     status: int | None
 
     if observed in (_EXEC_ERRNO, _EXEC_UNREADABLE):
@@ -511,7 +555,10 @@ def run(config: Config, *, preexec: Callable[[], None] | None = None) -> int:
         # no exit yet cannot prove success: the child could be pre-exec and
         # merely dying, with its fds already closed.  Wait for the actual wait
         # status and let that decide.
-        status = _reap(pid)
+        status, execution_timed_out = _reap_with_deadline(pid, execution_deadline)
+        killed_by_guardian = execution_timed_out
+        if execution_timed_out:
+            print(f"guardian: execution deadline exceeded ({config.execution_timeout}s)", file=sys.stderr, flush=True)
         if status is not None and os.WIFEXITED(status):
             # The only pre-exec normal exit reports an errno on the pipe first,
             # so a normal exit that reported nothing proves the image was
@@ -527,6 +574,7 @@ def run(config: Config, *, preexec: Callable[[], None] | None = None) -> int:
         # killed rather than left running; neither fact proves an execution.
         execve = evidence.EXECVE_AMBIGUOUS
         basis = evidence.BASIS_TIMEOUT
+        execution_timed_out = time.monotonic() >= execution_deadline
         killed_by_guardian = _kill(pid)
         status = _reap(pid)
 
@@ -547,6 +595,7 @@ def run(config: Config, *, preexec: Callable[[], None] | None = None) -> int:
         _exit_payload(
             config, guardian=guardian, worker=worker, status=status,
             killed_by_guardian=killed_by_guardian,
+            execution_timed_out=execution_timed_out,
         ),
     )
     if not exec_durable or not exit_durable:
@@ -597,6 +646,7 @@ def _exit_payload(
     worker: dict | None,
     status: int | None,
     killed_by_guardian: bool,
+    execution_timed_out: bool = False,
 ) -> dict:
     """The witnessed termination, plus what output existed when it arose."""
     payload = evidence.envelope(
@@ -616,6 +666,7 @@ def _exit_payload(
             _log_bytes(config.worker_log) if config.worker_log is not None else None
         ),
         "killed_by_guardian": killed_by_guardian,
+        "execution_timed_out": execution_timed_out,
     })
     return payload
 
@@ -629,6 +680,8 @@ def _config_from_args(argv: list[str]) -> Config:
     parser.add_argument("--job-id", required=True)
     parser.add_argument("--launch-tag", required=True)
     parser.add_argument("--launch-generation", required=True)
+    parser.add_argument("--execution-timeout", type=float, default=DEFAULT_EXECUTION_TIMEOUT)
+    parser.add_argument("--startup-timeout", type=float, default=EXEC_WAIT_SECONDS)
     output = parser.add_mutually_exclusive_group(required=True)
     output.add_argument("--worker-log", type=Path)
     output.add_argument("--worker-stdout", action="store_true")
@@ -647,6 +700,8 @@ def _config_from_args(argv: list[str]) -> Config:
         launch_generation=args.launch_generation,
         worker_log=args.worker_log,
         worker_argv=tuple(worker),
+        execution_timeout=args.execution_timeout,
+        startup_timeout=args.startup_timeout,
     )
 
 

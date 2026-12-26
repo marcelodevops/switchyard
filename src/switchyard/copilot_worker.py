@@ -18,7 +18,7 @@ class CopilotWorker(Worker):
         speed: Speed = Speed.MEDIUM,
         cost: Cost = Cost.MEDIUM,
         available: bool = True,
-        timeout: float = 120.0,
+        timeout: float = 1800.0,
         bin_path: str = "copilot",
         model: str | None = None,
     ) -> None:

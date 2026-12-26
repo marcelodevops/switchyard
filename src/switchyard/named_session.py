@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+from typing import Sequence
 
 
 def _git(directory: Path, *args: str) -> str:
@@ -24,10 +25,14 @@ def _common_dir(directory: Path) -> Path:
     return Path(_git(directory, "rev-parse", "--path-format=absolute", "--git-common-dir")).resolve()
 
 
-def prepare_worktree(name: str, directory: Path, storage: Path) -> tuple[Path, Path]:
+def _validate_name(name: str) -> None:
     if not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,47}", name):
         raise ValueError("name must be 1–48 lowercase letters, digits, hyphens, or underscores, starting with a letter or digit")
 
+
+
+def prepare_worktree(name: str, directory: Path, storage: Path) -> tuple[Path, Path]:
+    _validate_name(name)
     root = Path(_git(directory, "rev-parse", "--show-toplevel")).resolve()
     common = _common_dir(root)
     repo_id = hashlib.sha256(os.fsencode(common)).hexdigest()[:16]
@@ -52,12 +57,37 @@ def prepare_worktree(name: str, directory: Path, storage: Path) -> tuple[Path, P
     return worktree, state
 
 
-def run_named_session(name: str, *, worker: str | None, workers_config: Path | None = None) -> int:
-    from .supervisor.interactive import main as interactive_main
+def run_named_session(
+    name: str, *, worker: str | None, workers_config: Path | None = None,
+    detached: bool = False, additional_worktrees: Sequence[str] = (),
+) -> int:
+    from .supervisor import interactive, local
+    from .worker_setup import saved_workers_path
 
+    names = [name, *additional_worktrees]
+    for entry in names:
+        _validate_name(entry)
+    if len(set(names)) != len(names) or "workspace" in additional_worktrees:
+        raise ValueError("additional worktree names must be unique; workspace is reserved")
+    if additional_worktrees and not detached:
+        raise ValueError("--additional-worktree requires --detach")
+    if detached and worker is not None:
+        raise ValueError("--worker is for interactive sessions; detached sessions expose configured workers")
     original = Path.cwd()
-    config = workers_config.expanduser().resolve() if workers_config is not None else None
-    worktree, state = prepare_worktree(name, original, Path.home() / ".switchyard")
+    config = workers_config.expanduser().resolve(strict=True) if workers_config is not None else None
+    if detached and config is None and saved_workers_path().is_file():
+        config = saved_workers_path().resolve()
+    storage = Path.home() / ".switchyard"
+    worktree, state = prepare_worktree(name, original, storage)
+
+    if detached:
+        args = ["up", "--state-dir", str(state), "--workspace", f"workspace={worktree}"]
+        for extra in additional_worktrees:
+            extra_tree, _ = prepare_worktree(extra, original, storage)
+            args.extend(("--workspace", f"{extra}={extra_tree}"))
+        if config is not None:
+            args.extend(("--workers-config", str(config)))
+        return local.main(args)
     args = [str(worktree), "--state-dir", str(state)]
     if worker is not None:
         args.extend(("--worker", worker))
@@ -65,6 +95,6 @@ def run_named_session(name: str, *, worker: str | None, workers_config: Path | N
         args.extend(("--workers-config", str(config)))
     os.chdir(worktree)
     try:
-        return interactive_main(args)
+        return interactive.main(args)
     finally:
         os.chdir(original)

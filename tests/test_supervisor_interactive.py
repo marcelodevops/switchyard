@@ -18,7 +18,8 @@ def test_shell_dispatches_prompts_and_reads_incremental_output(tmp_path, monkeyp
             submissions.append((worker, workspace, prompt, idempotency_key))
             return {"job_id": f"job-{len(submissions)}"}
 
-        def wait(self, job_id):
+        def wait(self, job_id, *, timeout_seconds):
+            assert timeout_seconds == 5.0
             return {"state": "succeeded"}
 
         def result(self, job_id, *, offset=0):
