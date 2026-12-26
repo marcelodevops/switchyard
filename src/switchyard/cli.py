@@ -123,9 +123,10 @@ def create_parser() -> argparse.ArgumentParser:
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
 
+    subparsers.add_parser("setup", help="Configure a local agent interactively")
     p_init = subparsers.add_parser("init", help="Open a named Git worktree and start an interactive prompt")
     p_init.add_argument("name", help="Name of the worktree and its Switchyard session")
-    p_init.add_argument("--worker", default="agy", help="Configured worker to dispatch to")
+    p_init.add_argument("--worker", help="Configured worker to dispatch to")
 
     # Subcommand: workers
     subparsers.add_parser("workers", help="List registered workers")
@@ -179,6 +180,17 @@ def main(argv: list[str] | None = None) -> int:
     """Main CLI entrypoint."""
     parser = create_parser()
     args = parser.parse_args(argv)
+    if args.command == "setup":
+        from switchyard.worker_setup import setup_worker
+
+        try:
+            setup_worker()
+        except (EOFError, KeyboardInterrupt):
+            return 130
+        except (OSError, ValueError) as exc:
+            print(f"Error configuring worker: {exc}", file=sys.stderr)
+            return 1
+        return 0
     if args.command == "init":
         from switchyard.named_session import run_named_session
 

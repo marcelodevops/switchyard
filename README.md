@@ -180,6 +180,11 @@ Failed worker executions return an unsuccessful result and cause `run` to exit n
 
 ## V1 Quickstart (Local Supervisor & MCP)
 
+Run `switchyard setup` to add Agy, Codex, or OpenCode to your local worker
+configuration. The prompt asks for a name, executable, and optional model.
+Repeat it to add another agent. Both interactive launchers load
+`~/.switchyard/workers.toml` automatically.
+
 From an existing Git project with at least one commit, open a named session:
 
 ```bash
@@ -190,7 +195,7 @@ This creates branch `switchyard/cli-validation` from the project's current
 commit and opens the interactive prompt in a separate worktree under
 `~/.switchyard/worktrees/`. Run the same command from that project to reopen
 the worktree and its retained job state. Use `/quit` to return to your
-original terminal directory. Agy is the default worker. To select a
+original terminal directory. Agy is preferred when configured. Otherwise the first enabled saved worker is used. To select a
 configured worker, run `switchyard --config /path/to/workers.toml init cli-validation --worker NAME`.
 
 

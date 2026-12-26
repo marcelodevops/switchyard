@@ -30,7 +30,7 @@ def test_init_opens_and_reopens_the_same_worktree_and_state(tmp_path, monkeypatc
     def launch(args):
         worktree = Path(args[0])
         assert Path.cwd() == worktree.resolve()
-        assert args[3:] == ["--worker", "agy"]
+        assert args[3:] == []
         branch = subprocess.check_output(
             ["git", "branch", "--show-current"], text=True,
         ).strip()

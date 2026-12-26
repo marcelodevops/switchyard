@@ -52,13 +52,15 @@ def prepare_worktree(name: str, directory: Path, storage: Path) -> tuple[Path, P
     return worktree, state
 
 
-def run_named_session(name: str, *, worker: str, workers_config: Path | None = None) -> int:
+def run_named_session(name: str, *, worker: str | None, workers_config: Path | None = None) -> int:
     from .supervisor.interactive import main as interactive_main
 
     original = Path.cwd()
     config = workers_config.expanduser().resolve() if workers_config is not None else None
     worktree, state = prepare_worktree(name, original, Path.home() / ".switchyard")
-    args = [str(worktree), "--state-dir", str(state), "--worker", worker]
+    args = [str(worktree), "--state-dir", str(state)]
+    if worker is not None:
+        args.extend(("--worker", worker))
     if config is not None:
         args.extend(("--workers-config", str(config)))
     os.chdir(worktree)
